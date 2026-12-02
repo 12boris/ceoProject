@@ -59,7 +59,7 @@ async def send_telegram(text: str) -> str:
     return f"Отправлено в Telegram (chat {chat})"
 
 
-async def notify_site(url: str, alerts: list) -> list:
+async def notify_site(url: str, alerts: list, owner: str = "") -> list:
     """Пуш по новым алертам во все настроенные каналы. Ошибки не роняют
     проверку сайта — возвращаются строками для честного показа в UI."""
     if not alerts:

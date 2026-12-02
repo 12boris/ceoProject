@@ -15,7 +15,9 @@ OAuth — поэтому сервис хранит замеры, внесённ�
 """
 from __future__ import annotations
 
+import config
 import json
+import threading
 import re
 import time
 from datetime import date
@@ -24,12 +26,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-STORE = Path(__file__).with_name("positions.json")
+STORE = config.data_path("positions.json")
 DAILY_LIMIT = 30          # проверок позиций на кабинет в сутки
 XML_URL = "https://yandex.ru/search/xml"
 
 
 # ── хранилище ────────────────────────────────────────────────────────────────
+# load → изменить → save под одной блокировкой (sync-эндпоинты идут в пуле потоков)
+_LOCK = threading.RLock()
+
+
 def _empty() -> dict:
     return {"users": {}}
 
@@ -57,13 +63,18 @@ def user(email: str) -> dict:
     return u
 
 
-def set_key(email: str, key: str) -> str:
+def _set_key_unlocked(email: str, key: str) -> str:
     u = user(email)
     u["apikey"] = (key or "").strip()
     data = load()
     data["users"][email] = u
     save(data)
     return (u["apikey"][:4] + "…" + u["apikey"][-3:]) if len(u["apikey"]) > 9 else "…"
+
+
+def set_key(email: str, key: str) -> str:
+    with _LOCK:
+        return _set_key_unlocked(email, key)
 
 
 def get_key(email: str) -> str:
@@ -80,7 +91,7 @@ def quota_left(email: str) -> int:
     return max(0, DAILY_LIMIT - int(q.get("n", 0)))
 
 
-def _spend(email: str) -> None:
+def _spend_unlocked(email: str) -> None:
     u = user(email)
     today = date.today().isoformat()
     q = u.get("quota") or {}
@@ -93,6 +104,11 @@ def _spend(email: str) -> None:
     save(data)
 
 
+def _spend(email: str) -> None:
+    with _LOCK:
+        return _spend_unlocked(email)
+
+
 # ── история ──────────────────────────────────────────────────────────────────
 def _norm_host(s: str) -> str:
     h = (s or "").strip().lower()
@@ -101,7 +117,7 @@ def _norm_host(s: str) -> str:
     return h[4:] if h.startswith("www.") else h
 
 
-def add_ics(email: str, host: str, value: float) -> dict:
+def _add_ics_unlocked(email: str, host: str, value: float) -> dict:
     u = user(email)
     h = _norm_host(host)
     if not h or "." not in h:
@@ -112,6 +128,11 @@ def add_ics(email: str, host: str, value: float) -> dict:
     lst.append({"ts": time.strftime("%Y-%m-%d %H:%M"), "val": round(float(value), 1)})
     data = load(); data["users"][email] = u; save(data)
     return ics_history(email, h)
+
+
+def add_ics(email: str, host: str, value: float) -> dict:
+    with _LOCK:
+        return _add_ics_unlocked(email, host, value)
 
 
 def ics_history(email: str, host: str) -> dict:
@@ -137,13 +158,18 @@ def ics_hosts(email: str) -> list:
     return sorted(out, key=lambda x: x["host"])
 
 
-def add_pos(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
+def _add_pos_unlocked(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
     u = user(email)
     h = _norm_host(host)
     key = f"{int(lr)}:{(query or '').strip().lower()}"
     u["pos"].setdefault(h, {}).setdefault(key, []).append(
         {"ts": time.strftime("%Y-%m-%d %H:%M"), "rank": rank, "depth": depth})
     data = load(); data["users"][email] = u; save(data)
+
+
+def add_pos(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
+    with _LOCK:
+        return _add_pos_unlocked(email, host, lr, query, rank, depth)
 
 
 def pos_history(email: str, host: str, lr: int, query: str) -> list:

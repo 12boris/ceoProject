@@ -16,6 +16,8 @@ audit_engine.py — движок РЕАЛЬНОГО SEO-аудита (прото
 Автор: прототип для проверки гипотезы. Дальше — вынос в воркеры и БД.
 """
 
+import config
+import netguard
 import asyncio
 import json
 import os
@@ -422,19 +424,12 @@ async def audit_site(url: str, competitors: list[str] | None = None) -> dict:
     parsed = urlparse(url)
     if not parsed.netloc or "." not in parsed.netloc:
         raise ValueError("Некорректный URL: " + url)
-    # защита от SSRF: только публичные хосты
-    host = parsed.netloc.split("@")[-1].split(":")[0].lower()
-    import ipaddress
-    try:
-        if ipaddress.ip_address(host).is_private:
-            raise ValueError("Приватные адреса запрещены")
-    except ValueError as e:
-        if "запрещены" in str(e):
-            raise
-        pass  # обычный домен — ок
+    # защита от SSRF: хост и каждый редирект проверяет netguard (DNS → только
+    # публичные адреса); заранее — чтобы ошибка была понятной, а не «сайт недоступен»
+    await netguard.check_url(url)
 
     limits = httpx.Limits(max_connections=10)
-    async with httpx.AsyncClient(limits=limits) as client:
+    async with netguard.client(limits=limits, timeout=5.0) as client:
         res = await fetch_page(client, url)                      # 1. страница
         op = parse_onpage(url, res)                              # 2. on-page
         rs, dead, psi = {}, [], None
@@ -476,7 +471,7 @@ async def audit_site(url: str, competitors: list[str] | None = None) -> dict:
 # БОРТОВОЙ ЖУРНАЛ (этап O): что проверялось и когда, независимо от кабинетов.
 # Один файл JSONL, максимум MAX_LOG строк — старые вытесняются.
 # ══════════════════════════════════════════════════════════════════════════════
-LOG_FILE = Path(__file__).with_name("audit_log.jsonl")
+LOG_FILE = config.data_path("audit_log.jsonl")
 MAX_LOG = 500
 
 

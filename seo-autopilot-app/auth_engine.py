@@ -30,7 +30,9 @@ hmac + base64 из stdlib. Вход с включённой 2FA: пароль �
 База старой версии мигрирует автоматически (добавление таблиц и колонок).
 """
 
+import config
 import base64
+import logging
 import hashlib
 import hmac
 import os
@@ -44,7 +46,8 @@ from pathlib import Path
 
 import tariffs
 
-DB = Path(__file__).with_name("auth.db")
+DB = config.data_path("auth.db")
+log = logging.getLogger("seoap.auth")
 SESSION_DAYS = 7
 MIN_PW = 8
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -96,15 +99,50 @@ def _conn() -> sqlite3.Connection:
     return con
 
 
+LEGACY_DEFAULT_PW = "admin12345"      # пароль старых версий — больше не допускается
+ADMIN_PW_FILE = "admin_password.txt"   # сюда пишется сгенерированный пароль админа
+
+
+def _admin_initial_password() -> tuple[str, bool]:
+    """Пароль админа: ADMIN_PASSWORD из keys.env или случайный (generated=True).
+
+    Случайный пароль записывается в файл admin_password.txt в папке данных
+    (права 600) и печатается в лог один раз — его нужно сменить после входа.
+    """
+    pw = os.getenv("ADMIN_PASSWORD", "").strip()
+    if pw and pw != LEGACY_DEFAULT_PW and len(pw) >= MIN_PW:
+        return pw, False
+    pw = secrets.token_urlsafe(12)
+    f = config.data_path(ADMIN_PW_FILE)
+    f.write_text(f"admin@local\n{pw}\n", encoding="utf-8")
+    try:
+        os.chmod(f, 0o600)
+    except OSError:
+        pass
+    log.warning("ADMIN_PASSWORD не задан (или слишком простой) — сгенерирован пароль "
+                "админа, он записан в %s. Войдите и смените его.", f)
+    return pw, True
+
+
 def bootstrap_admin() -> None:
-    """Создаёт админа при первом запуске. Пароль не перезаписывает существующий."""
+    """Создаёт админа при первом запуске. Существующий пароль не трогает —
+    кроме заводского admin12345 старых версий: он заменяется (ADMIN_PASSWORD
+    или случайный пароль в admin_password.txt), иначе в систему зайдёт любой."""
     con = _conn()
-    if not con.execute("SELECT 1 FROM users WHERE email='admin@local'").fetchone():
-        pw = os.getenv("ADMIN_PASSWORD", "").strip() or "admin12345"
+    row = con.execute("SELECT pw FROM users WHERE email='admin@local'").fetchone()
+    if not row:
+        pw, _ = _admin_initial_password()
         con.execute("INSERT INTO users(email, pw, role, tariff, created) VALUES(?,?,?,?,?)",
                     ("admin@local", hash_password(pw), "admin", "agency",
                      datetime.now(timezone.utc).isoformat(timespec="seconds")))
         con.commit()
+    elif verify_password(LEGACY_DEFAULT_PW, row["pw"]):
+        pw, _ = _admin_initial_password()
+        con.execute("UPDATE users SET pw=? WHERE email='admin@local'", (hash_password(pw),))
+        con.execute("DELETE FROM sessions WHERE email='admin@local'")
+        con.commit()
+        log.warning("Заводской пароль admin12345 заменён (см. ADMIN_PASSWORD / %s).",
+                    ADMIN_PW_FILE)
     con.close()
     # аварийный выключатель (этап H/J): потеряны и телефон, и коды восстановления —
     # снимаем и 2FA, и принудительный режим, иначе админ зациклится на подключении
@@ -223,6 +261,14 @@ def set_password(email: str, old: str, new: str) -> None:
     con.close()
 
 
+def drop_sessions(email: str, keep: str = "") -> None:
+    """Завершить все сессии пользователя (кроме keep) — после смены пароля."""
+    con = _conn()
+    con.execute("DELETE FROM sessions WHERE email=? AND token<>?", (_norm(email), keep))
+    con.commit()
+    con.close()
+
+
 def active_tariff(user: dict) -> str:
     """Оплаченный тариф или Free, если срок вышел (админ — без ограничений)."""
     if user.get("role") == "admin":
@@ -303,6 +349,16 @@ def payment_by_provider_ref(provider_ref: str, provider: str = "yookassa") -> di
     return dict(row) if row else None
 
 
+def payment_claim(ref: str) -> bool:
+    """Атомарно переводит платёж в paid. True — только у ОДНОГО вызывающего:
+    confirm и webhook, пришедшие одновременно, не активируют тариф дважды."""
+    con = _conn()
+    cur = con.execute("UPDATE payments SET status='paid' WHERE ref=? AND status<>'paid'", (ref,))
+    con.commit()
+    con.close()
+    return cur.rowcount == 1
+
+
 def payment_mark(ref: str, status: str) -> None:
     con = _conn()
     con.execute("UPDATE payments SET status=? WHERE ref=?", (status, ref))
@@ -354,6 +410,7 @@ def set_password_direct(email: str, new: str) -> None:
         raise ValueError(f"Пароль от {MIN_PW} символов.")
     con = _conn()
     cur = con.execute("UPDATE users SET pw=? WHERE email=?", (hash_password(new), _norm(email)))
+    con.execute("DELETE FROM sessions WHERE email=?", (_norm(email),))   # старые сессии — вон
     con.commit()
     con.close()
     if cur.rowcount == 0:

@@ -1,0 +1,20 @@
+# данные и секреты — никогда в git
+keys.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+monitor.json
+positions.json
+audit_log.jsonl
+admin_password.txt
+_out/
+data/
+seo-autopilot-app/fonts/*.ttf
+
+# окружение и кэши
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tmp

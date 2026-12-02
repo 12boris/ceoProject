@@ -29,6 +29,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import netguard
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Лимиты — как в audit_engine: дешёвый хостинг, никакого «соскана».
 # ──────────────────────────────────────────────────────────────────────────────
@@ -157,7 +159,7 @@ async def analyze_index(host_raw: str) -> dict:
     now = datetime.now(timezone.utc)
     notes = []
 
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+    async with netguard.client(timeout=TIMEOUT) as client:
         # ── 1. robots.txt ────────────────────────────────────────────────────
         robots_status, robots_text = await _fetch(client, base + "/robots.txt")
         robots_ok = robots_status == 200 and bool((robots_text or "").strip())
@@ -293,7 +295,7 @@ async def collect_links(url_raw: str, limit: int = 50) -> dict:
     base = f"https://{host}"
     notes = []
 
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+    async with netguard.client(timeout=TIMEOUT) as client:
         # ── sitemap: адрес из robots.txt, иначе /sitemap.xml ─────────────────
         urls, source, sub_maps = [], "", []
         rb_status, rb_text = await _fetch(client, base + "/robots.txt")

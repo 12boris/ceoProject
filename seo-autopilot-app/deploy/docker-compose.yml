@@ -1,9 +1,12 @@
 # deploy/docker-compose.yml — приложение + Caddy (reverse proxy, сертификаты Let's Encrypt
 # выдаются автоматически). Запуск на VPS:  DOMAIN=seo.example.ru docker compose up -d --build
 #
-# Данные (auth.db, monitor.json, keys.env, _out/, fonts/) монтируются из папки
-# приложения — обновление образа данные не трогает. Перед первым запуском:
-#   touch auth.db monitor.json   (docker не умеет монтировать несуществующие файлы)
+# Все данные (auth.db, monitor.json, positions.json, webhooks.db, журнал, _out/)
+# лежат в папке ../data и монтируются томом — обновление образа их не трогает.
+# Перед первым запуском:  mkdir -p ../data
+# Переход со старой схемы (файлы рядом с приложением):
+#   mkdir -p ../data && mv ../auth.db ../monitor.json ../data/ 2>/dev/null
+#   mv ../webhooks.db ../positions.json ../audit_log.jsonl ../data/ 2>/dev/null
 
 services:
   app:
@@ -15,13 +18,17 @@ services:
       - "8000"
     volumes:
       - ../keys.env:/app/keys.env:ro        # ключи — только чтение
-      - ../auth.db:/app/auth.db             # кабинеты и платежи
-      - ../monitor.json:/app/monitor.json   # мониторинг
-      - ../_out:/app/_out                   # исправленные ZIP-архивы
+      - ../data:/app/data                   # ВСЕ данные приложения
       - ../fonts:/app/fonts                 # свои TTF для PDF (если есть)
     environment:
       # DOMAIN читает Caddy (ниже), приложению достаточно proxy-headers
       - DOMAIN=${DOMAIN:-seo.example.ru}
+      - SEOAP_DATA_DIR=/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   caddy:
     image: caddy:2

@@ -33,8 +33,11 @@ broken_urls}} (последние 30/20). owner — email клиента-вла�
 заглушек: мониторинг видит то же, что видит Google.
 """
 
+import config
 import asyncio
 import json
+import logging
+import threading
 import os
 import re
 import secrets
@@ -55,15 +58,20 @@ import tg_engine
 import webhook_engine
 import ws_engine
 
-STORE = Path(__file__).with_name("monitor.json")
+STORE = config.data_path("monitor.json")
 MAX_HISTORY = 30
 MAX_ALERTS = 20
 CRAWL_EVERY_DAYS = 7        # интервал автоматического обхода
 MAX_CRAWLS_PER_SWEEP = 2    # не больше двух обходов за свип — бережём хостинг и сайты
 
-# доступ к реестру из задачи планировщика и из ручных вызовов
-_LOCK = asyncio.Lock()
-_SCHED = {"running": False, "next_sweep": None}
+# Реестр меняется только короткими транзакциями «прочитать → изменить →
+# записать» под _FILE_LOCK (threading — sync-эндпоинты FastAPI работают в пуле
+# потоков). Долгие аудиты и обходы идут ВНЕ блокировки, а результат
+# накладывается на свежую копию реестра — параллельные действия не теряются.
+_FILE_LOCK = threading.RLock()
+_BUSY: set = set()            # id сайтов, которые сейчас проверяются/обходятся
+_SCHED = {"running": False, "next_sweep": None, "last_error": ""}
+log = logging.getLogger("seoap.monitor")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -81,9 +89,43 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
-    tmp = STORE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(STORE)
+    with _FILE_LOCK:
+        tmp = STORE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(STORE)
+
+
+def _update(fn):
+    """Атомарная транзакция над реестром: fn(data) меняет dict, результат fn
+    возвращается. Внутри fn нельзя await — только быстрые изменения."""
+    with _FILE_LOCK:
+        data = _load()
+        res = fn(data)
+        _save(data)
+        return res
+
+
+def _find(data: dict, site_id: str) -> dict | None:
+    return next((s for s in data["sites"] if s["id"] == site_id), None)
+
+
+def get_site(site_id: str) -> dict | None:
+    return _find(_load(), site_id)
+
+
+async def _notify(site_url: str, owner: str, alerts: list) -> None:
+    """Лента (L) + вебхуки (M) + пуш-алерты (K). Ошибки пишутся в лог и не
+    роняют проверку."""
+    if not alerts:
+        return
+    for name, coro in (
+            ("webhook", lambda: webhook_engine.dispatch(webhook_engine.alert_event(site_url, alerts))),
+            ("ws", lambda: ws_engine.alert_events(site_url, alerts, owner=owner)),
+            ("push", lambda: tg_engine.notify_site(site_url, alerts, owner=owner))):
+        try:
+            await coro()
+        except Exception:
+            log.exception("Уведомление %s для %s не отправлено", name, site_url)
 
 
 def _now() -> datetime:
@@ -199,13 +241,8 @@ def _owner_tariff(site: dict) -> str:
     return auth_engine.active_tariff(user) if user else "agency"
 
 
-async def _crawl_site(site: dict, client: httpx.AsyncClient | None = None) -> dict:
-    """Обход одного сайта: кап по тарифу владельца, дифф-алерты, сводка в site.
-
-    Без save — вызывает либо run_sweep (сохраняет сам), либо run_crawl.
-    """
-    cap = tariffs.crawl_pages_for(_owner_tariff(site))
-    rep = await crawl_engine.crawl(site["url"], cap, client=client)
+def _apply_crawl(site: dict, rep: dict, cap: int) -> list:
+    """Накладывает отчёт обхода на сайт: дифф-алерты, сводка, история."""
     prev = site.get("crawl")
     ts = _now().isoformat(timespec="seconds")
     new_alerts = [{"ts": ts, "level": level, "text": text}
@@ -226,41 +263,38 @@ async def _crawl_site(site: dict, client: httpx.AsyncClient | None = None) -> di
          "problems": s["total_issues"]})
     site["crawl_history"] = site["crawl_history"][-MAX_HISTORY:]
     site["last_crawl_report"] = rep        # для white-label PDF по обходу (этап I)
-    # лента (L) + вебхуки (M) + пуш-алерты (K) — ошибки не роняют обход
-    if new_alerts:
-        try:
-            await webhook_engine.dispatch(webhook_engine.alert_event(site["url"], new_alerts))
-        except Exception:
-            pass
-        try:
-            await ws_engine.alert_events(site["url"], new_alerts)
-        except Exception:
-            pass
-        try:
-            await tg_engine.notify_site(site["url"], new_alerts)
-        except Exception:
-            pass
-    return rep
+    return new_alerts
 
 
 async def run_crawl(site_id: str, client: httpx.AsyncClient | None = None) -> dict:
-    """Ручной обход «сейчас» (эндпоинт /api/monitor/crawl) — с блокировкой и save."""
-    async with _LOCK:
-        data = _load()
-        site = next((s for s in data["sites"] if s["id"] == site_id), None)
-        if not site:
-            raise ValueError("Сайт не найден в мониторинге.")
-        rep = await _crawl_site(site, client)
-        _save(data)
+    """Обход сайта: краулер вне блокировки, результат — короткой транзакцией."""
+    site = get_site(site_id)
+    if not site:
+        raise ValueError("Сайт не найден в мониторинге.")
+    if ("crawl", site_id) in _BUSY:
+        raise ValueError("Обход этого сайта уже идёт — дождитесь результата.")
+    _BUSY.add(("crawl", site_id))
+    try:
+        cap = tariffs.crawl_pages_for(_owner_tariff(site))
+        rep = await crawl_engine.crawl(site["url"], cap, client=client)
+
+        def apply(data):
+            s = _find(data, site_id)
+            return (s, _apply_crawl(s, rep, cap)) if s else (None, [])
+        s, new_alerts = _update(apply)
+        if s is None:
+            raise ValueError("Сайт удалён во время обхода.")
+        await _notify(s["url"], s.get("owner", ""), new_alerts)
         return rep
+    finally:
+        _BUSY.discard(("crawl", site_id))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 3. ПРОГОН ОДНОГО САЙТА + API-ФУНКЦИИ
 # ══════════════════════════════════════════════════════════════════════════════
-async def check_site(site: dict) -> dict:
-    """Реальный аудит сайта → обновление истории и алертов. Возвращает обновлённый сайт."""
-    report = await audit_engine.audit_site(site["url"], site.get("competitors") or [])
+def _apply_report(site: dict, report: dict) -> list:
+    """Накладывает отчёт аудита на сайт → новые алерты."""
     snap = _snapshot(report)
     prev = site["history"][-1] if site.get("history") else None
     site.setdefault("history", []).append(snap)
@@ -275,94 +309,129 @@ async def check_site(site: dict) -> dict:
     site["delta"] = (snap["score"] - prev["score"]) if prev else 0
     site["last_report"] = report          # для «открыть последний отчёт» / PDF
     audit_engine.log_entry("свайп", site["url"], snap["score"], "мониторинг")   # журнал (этап O)
-    # лента (L) + вебхуки (M) + пуш-алерты (K) — ошибки не роняют проверку
-    if new_alerts:
-        try:
-            await webhook_engine.dispatch(webhook_engine.alert_event(site["url"], new_alerts))
-        except Exception:
-            pass
-        try:
-            await ws_engine.alert_events(site["url"], new_alerts)
-        except Exception:
-            pass
-        try:
-            await tg_engine.notify_site(site["url"], new_alerts)
-        except Exception:
-            pass
-    return site
+    return new_alerts
+
+
+async def check_site(site_id: str) -> dict:
+    """Реальный аудит сайта (вне блокировки) → история и алерты (транзакцией).
+    Возвращает обновлённый сайт."""
+    site = get_site(site_id)
+    if not site:
+        raise ValueError("Сайт не найден в мониторинге.")
+    if ("check", site_id) in _BUSY:
+        raise ValueError("Проверка этого сайта уже идёт — дождитесь результата.")
+    _BUSY.add(("check", site_id))
+    try:
+        report = await audit_engine.audit_site(site["url"], site.get("competitors") or [])
+
+        def apply(data):
+            s = _find(data, site_id)
+            return (s, _apply_report(s, report)) if s else (None, [])
+        s, new_alerts = _update(apply)
+        if s is None:
+            raise ValueError("Сайт удалён во время проверки.")
+        await _notify(s["url"], s.get("owner", ""), new_alerts)
+        return s
+    finally:
+        _BUSY.discard(("check", site_id))
 
 
 async def add_site(url: str, interval_h: int, competitors: list, owner: str = "",
-                   crawl_weekly: bool = False) -> dict:
-    """Добавляет сайт и СРАЗУ делает первый прогон (пользователь видит базу)."""
-    data = _load()
-    if any(s["url"] == url for s in data["sites"]):
+                   crawl_weekly: bool = False, max_owned: int | None = None) -> dict:
+    """Добавляет сайт и СРАЗУ делает первый прогон (пользователь видит базу).
+    max_owned — лимит тарифа владельца, перепроверяется в транзакции (два
+    одновременных добавления не обойдут лимит)."""
+    if any(s["url"] == url for s in _load()["sites"]):
         raise ValueError(f"«{url}» уже под мониторингом.")
     site = {"id": secrets.token_hex(6), "url": url,
             "competitors": competitors[:3], "interval_h": max(6, min(int(interval_h), 168)),
             "owner": owner,                      # email клиента-владельца (этап D)
             "crawl_weekly": bool(crawl_weekly),  # еженедельный полный обход (этап G)
             "added_at": _now().isoformat(timespec="seconds")}
-    await check_site(site)
-    data["sites"].append(site)
-    _save(data)
+    report = await audit_engine.audit_site(url, site["competitors"])
+    _apply_report(site, report)
+
+    def apply(data):
+        if any(s["url"] == url for s in data["sites"]):
+            raise ValueError(f"«{url}» уже под мониторингом.")
+        if max_owned is not None and \
+                sum(1 for s in data["sites"] if s.get("owner") == owner) >= max_owned:
+            raise LimitError(f"Лимит тарифа: {max_owned} сайт(ов).")
+        data["sites"].append(site)
+    with _FILE_LOCK:                      # _update пишет файл, только если apply не упал
+        data = _load()
+        apply(data)
+        _save(data)
     return site
 
 
+class LimitError(ValueError):
+    """Превышен лимит сайтов тарифа."""
+
+
 def remove_site(site_id: str) -> bool:
-    data = _load()
-    before = len(data["sites"])
-    data["sites"] = [s for s in data["sites"] if s["id"] != site_id]
-    if len(data["sites"]) < before:
-        _save(data)
-        return True
-    return False
+    def apply(data):
+        before = len(data["sites"])
+        data["sites"] = [s for s in data["sites"] if s["id"] != site_id]
+        return len(data["sites"]) < before
+    return _update(apply)
+
+
+def set_crawl_weekly(site_id: str, on: bool) -> bool:
+    def apply(data):
+        s = _find(data, site_id)
+        if s:
+            s["crawl_weekly"] = bool(on)
+        return bool(s)
+    return _update(apply)
+
+
+def _add_warn(site_id: str, text: str) -> dict | None:
+    warn = {"ts": _now().isoformat(timespec="seconds"), "level": "warn", "text": text}
+
+    def apply(data):
+        s = _find(data, site_id)
+        if s:
+            s.setdefault("alerts", []).append(warn)
+            s["alerts"] = s["alerts"][-MAX_ALERTS:]
+            if text.startswith("Сайт недоступен"):
+                s["last_run"] = warn["ts"]          # не долбим лежащий сайт каждые 10 минут
+        return s
+    s = _update(apply)
+    return (s, warn) if s else None
 
 
 async def run_sweep() -> list:
-    """Один проход: все сайты, у которых подошло время проверки или обхода."""
-    async with _LOCK:
-        data = _load()
-        now = _now()
-        checked = []
-        crawled = 0
-        for s in data["sites"]:
-            last = s.get("last_run")
+    """Один проход: все сайты, у которых подошло время проверки или обхода.
+    Каждый сайт — отдельная транзакция; реестр не блокируется на время аудита."""
+    now = _now()
+    checked = []
+    crawled = 0
+    for s in _load()["sites"]:
+        last = s.get("last_run")
+        try:
             due = (not last) or (now - datetime.fromisoformat(last)
                                  >= timedelta(hours=s.get("interval_h", 24)))
-            if due:
-                try:
-                    await check_site(s)
-                    checked.append(s["id"])
-                except Exception as e:
-                    warn = {"ts": now.isoformat(timespec="seconds"), "level": "warn",
-                            "text": f"Сайт недоступен при проверке: {type(e).__name__}"}
-                    s.setdefault("alerts", []).append(warn)
-                    s["alerts"] = s["alerts"][-MAX_ALERTS:]
-                    try:                     # вебхуки + лента + пуш (этапы M+L+K)
-                        await webhook_engine.dispatch(webhook_engine.alert_event(s["url"], [warn]))
-                    except Exception:
-                        pass
-                    try:
-                        await ws_engine.alert_events(s["url"], [warn])
-                    except Exception:
-                        pass
-                    try:
-                        await tg_engine.notify_site(s["url"], [warn])
-                    except Exception:
-                        pass
-            # еженедельный обход (этап G): не больше MAX_CRAWLS_PER_SWEEP за свип
-            if crawled < MAX_CRAWLS_PER_SWEEP and crawl_due(s, now):
-                try:
-                    await _crawl_site(s)
-                    crawled += 1
-                except Exception as e:
-                    s.setdefault("alerts", []).append(
-                        {"ts": now.isoformat(timespec="seconds"), "level": "warn",
-                         "text": f"Обход сайта не удался: {type(e).__name__}"})
-                    s["alerts"] = s["alerts"][-MAX_ALERTS:]
-            _save(data)
-        return checked
+        except ValueError:
+            due = True
+        if due:
+            try:
+                await check_site(s["id"])
+                checked.append(s["id"])
+            except Exception as e:
+                log.warning("Проверка %s не удалась: %r", s["url"], e)
+                r = _add_warn(s["id"], f"Сайт недоступен при проверке: {type(e).__name__}")
+                if r:
+                    await _notify(s["url"], s.get("owner", ""), [r[1]])
+        # еженедельный обход (этап G): не больше MAX_CRAWLS_PER_SWEEP за свип
+        if crawled < MAX_CRAWLS_PER_SWEEP and crawl_due(s, now):
+            try:
+                await run_crawl(s["id"])
+                crawled += 1
+            except Exception as e:
+                log.warning("Обход %s не удался: %r", s["url"], e)
+                _add_warn(s["id"], f"Обход сайта не удался: {type(e).__name__}")
+    return checked
 
 
 async def scheduler_loop():
@@ -371,14 +440,17 @@ async def scheduler_loop():
     while True:
         try:
             await run_sweep()
-        except Exception:
-            pass
+            _SCHED["last_error"] = ""
+        except Exception as e:
+            log.exception("Свип мониторинга упал")
+            _SCHED["last_error"] = f"{type(e).__name__}: {e}"[:200]
         _SCHED["next_sweep"] = (_now() + timedelta(minutes=10)).isoformat(timespec="seconds")
         await asyncio.sleep(600)
 
 
 def scheduler_status() -> dict:
-    return {"running": _SCHED["running"], "next_sweep": _SCHED.get("next_sweep")}
+    return {"running": _SCHED["running"], "next_sweep": _SCHED.get("next_sweep"),
+            "last_error": _SCHED.get("last_error", "")}
 
 
 def list_sites(owner_email: str | None = None) -> dict:
@@ -499,10 +571,21 @@ def owned_count(email: str) -> int:
 
 def assign_site(site_id: str, email: str) -> bool:
     """Назначить сайт клиенту (email='' — снять назначение)."""
-    data = _load()
-    for s in data["sites"]:
-        if s["id"] == site_id:
+    def apply(data):
+        s = _find(data, site_id)
+        if s:
             s["owner"] = email
-            _save(data)
-            return True
-    return False
+        return bool(s)
+    return _update(apply)
+
+
+def unassign_owner(email: str) -> int:
+    """Все сайты клиента → в пул «без владельца» (при удалении кабинета)."""
+    def apply(data):
+        n = 0
+        for s in data["sites"]:
+            if s.get("owner") == email:
+                s["owner"] = ""
+                n += 1
+        return n
+    return _update(apply)

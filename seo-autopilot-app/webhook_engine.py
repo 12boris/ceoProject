@@ -20,6 +20,8 @@ webhook_engine.py — webhook-режим для интеграций (этап M
 в пуш-пушку.
 """
 
+import config
+import netguard
 import hashlib
 import hmac
 import asyncio
@@ -30,7 +32,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-STORE = Path(__file__).with_name("webhooks.db")
+STORE = config.data_path("webhooks.db")
 MAX_HOOKS = 5
 MAX_QUEUE = 50
 TIMEOUT_S = 8.0
@@ -136,7 +138,7 @@ async def dispatch(event: dict) -> list:
     import httpx
     body = json.dumps(event, ensure_ascii=False).encode()
     out = []
-    async with httpx.AsyncClient(timeout=TIMEOUT_S) as cl:
+    async with netguard.client(timeout=TIMEOUT_S, follow_redirects=False) as cl:
         for r in rows:
             sig = sign(r["secret"], body)
             ok = False
@@ -193,7 +195,7 @@ async def retry_due() -> list:
     con.close()
     import httpx
     out = []
-    async with httpx.AsyncClient(timeout=TIMEOUT_S) as cl:
+    async with netguard.client(timeout=TIMEOUT_S, follow_redirects=False) as cl:
         for rt in rows:
             attempt = rt["attempt"] + 1
             ok = False

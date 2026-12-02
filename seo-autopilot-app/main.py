@@ -119,6 +119,9 @@ from pydantic import BaseModel, Field
 
 import httpx
 
+import config
+import netguard
+import ratelimit
 import audit_engine
 import ai_engine
 import auth_engine
@@ -137,14 +140,7 @@ import pos_engine
 import index_engine
 import regions
 
-# Ключи можно задать через keys.env (его читает run.sh) или прямо в окружении.
-_kfile = Path(__file__).with_name("keys.env")
-if _kfile.exists():
-    for _line in _kfile.read_text(encoding="utf-8").splitlines():
-        _line = _line.strip()
-        if _line and not _line.startswith("#") and "=" in _line:
-            _k, _v = _line.split("=", 1)
-            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+# Ключи можно задать через keys.env (читает config при импорте) или в окружении.
 audit_engine.PSI_API_KEY = os.getenv("PSI_API_KEY", "").strip()
 audit_engine.DFS_API_KEY = os.getenv("DFS_API_KEY", "").strip()
 # LLM-контур (этап A): Groq — основной (бесплатный tier), OpenAI — запасной.
@@ -186,13 +182,14 @@ class WebhookAdd(BaseModel):
 
 
 @app.post("/api/webhooks/add")
-def api_webhook_add(request: Request, body: WebhookAdd):
+async def api_webhook_add(request: Request, body: WebhookAdd):
     """Подписка URL на события (этап M, только админ): секрет возвращается
     один раз — приёмник проверяет X-SEOAP-Signature (HMAC-SHA256 от тела)."""
     user = require_user(request)
     if user["role"] != "admin":
         raise HTTPException(status_code=403, detail="Вебхуки подписывает администратор агентства.")
     try:
+        await netguard.check_url(body.url.strip())       # SSRF: только публичные приёмники
         row = webhook_engine.subscribe(body.url, body.secret)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -256,6 +253,9 @@ _STATUS_HITS: dict = {}
 
 def _status_rate_ok(token: str) -> bool:
     now = time.time()
+    if len(_STATUS_HITS) > 1000:                     # гигиена памяти
+        for k in [k for k, v in _STATUS_HITS.items() if not v or now - v[-1] > 60]:
+            _STATUS_HITS.pop(k, None)
     hits = [t for t in _STATUS_HITS.get(token, []) if now - t < 60]
     ok = len(hits) < _STATUS_LIMIT
     if ok:
@@ -397,15 +397,29 @@ def api_audit_log_csv(request: Request, limit: int = Query(500, ge=1, le=500)):
                     media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": "attachment; filename=seo-journal.csv"})
 
-# CORS: по умолчанию «для всех» — чтобы демо-HTML открывался даже с file://
-# (MVP). В продакшне задайте CORS_ORIGINS=https://seo.example.ru в keys.env —
-# тогда доступ только с вашего домена.
-_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_origins or ["*"], allow_methods=["*"], allow_headers=["*"],
-    allow_credentials=True,
-)
+# CORS: по умолчанию выключен — интерфейс отдаётся этим же сервером (same-origin),
+# чужим сайтам доступ к API с cookie пользователя не нужен. Если интерфейс живёт
+# на другом домене — перечислите его: CORS_ORIGINS=https://seo.example.ru
+_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",")
+            if o.strip() and o.strip() != "*"]
+if _origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins, allow_methods=["*"], allow_headers=["*"],
+        allow_credentials=True,
+    )
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    """Базовые защитные заголовки — даже если перед приложением нет Caddy."""
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    if request.url.path.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
 
 UI = Path(__file__).with_name("ui.html")            # рабочий дашборд 2.0 → /dashboard
 LANDING = Path(__file__).with_name("index.html")    # лендинг 2.0 (демо-центр) → /
@@ -413,7 +427,7 @@ MASCOT_PAGE = Path(__file__).with_name("mascot.html")  # живой маскот
 DEMO_PAGE = Path(__file__).with_name("demo.html")   # офлайн-демо v1.x → /demo
 
 # Готовые архивы ZIP-режима: папка рядом с приложением, файлы чистятся раз в час.
-_OUT = Path(__file__).with_name("_out")
+_OUT = config.data_path("_out")
 _OUT.mkdir(exist_ok=True)
 _ZIP_TTL = 3600           # сек, сколько живёт скачанный архив
 
@@ -440,6 +454,16 @@ def require_admin(user: dict) -> dict:
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Только для администратора.")
     return user
+
+
+def _own_site(user: dict, site_id: str) -> dict:
+    """Сайт мониторинга, к которому у пользователя есть доступ, иначе 404/403."""
+    site = monitor_engine.get_site(site_id)
+    if not site:
+        raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
+    if user["role"] != "admin" and site.get("owner") != user["email"]:
+        raise HTTPException(status_code=403, detail="Это сайт другого клиента.")
+    return site
 
 
 def _list_for(user: dict) -> dict:
@@ -534,7 +558,12 @@ async def api_ssl(request: Request, host: str = Query("")):
     from datetime import datetime, timezone
     ctx = _ssl.create_default_context()
     try:
-        with socket.create_connection((host, 443), timeout=8) as sock:
+        addrs = await netguard.check_host(host, 443)     # SSRF: только публичные адреса
+    except netguard.Blocked as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        # соединяемся с уже проверенным адресом (без повторного DNS — нет rebinding)
+        with socket.create_connection((addrs[0], 443), timeout=8) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ss:
                 cert = ss.getpeercert()
     except Exception as e:
@@ -647,7 +676,7 @@ async def ws_alerts(ws: WebSocket):
         await ws.close(code=1008)
         return
     await ws.accept()
-    await ws_engine.register(ws)
+    await ws_engine.register(ws, user)
 
 
 @app.get("/api/alerts/export.csv")
@@ -705,8 +734,9 @@ def api_brand_get(request: Request):
 
 @app.post("/api/notify/test")
 async def api_notify_test(request: Request):
-    """Тестовый пуш (этап K): Telegram и/или email по реальным ключам."""
-    require_user(request)
+    """Тестовый пуш (этап K): Telegram и/или email по реальным ключам.
+    Каналы агентства — общие, поэтому тест отправляет только администратор."""
+    user = require_admin(require_user(request))
     if not tg_engine.tg_configured() and not tg_engine.email_configured():
         raise HTTPException(status_code=400,
                             detail="Пуши не настроены: добавьте TELEGRAM_BOT_TOKEN/"
@@ -716,7 +746,8 @@ async def api_notify_test(request: Request):
         [{"level": "ok", "text": "Это тестовый пуш — уведомления настроены и работают."}])
     await ws_engine.broadcast({"kind": "test", "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                "level": "ok",
-                               "text": "Тестовое событие: лента живых алертов работает."})
+                               "text": "Тестовое событие: лента живых алертов работает."},
+                              only=user["email"])
     wh = await webhook_engine.dispatch({"kind": "test", "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                         "text": "Тестовое событие: вебхуки работают."})
     return JSONResponse({"ok": True, "results": results or ["Каналы не настроены."],
@@ -859,9 +890,10 @@ async def api_monitor_add(request: Request, body: SiteIn):
     """Добавляет сайт и сразу делает первый реальный прогон (база для сравнений)."""
     user = require_user(request)
     # лимит тарифа: у клиента не больше limit сайтов под мониторингом (админ — без лимита)
+    max_owned = None
     if user["role"] != "admin":
         limit = auth_engine.active_tariff(user)
-        n = tariffs.limit_for(limit)
+        n = max_owned = tariffs.limit_for(limit)
         if monitor_engine.owned_count(user["email"]) >= n:
             raise HTTPException(status_code=402,
                                 detail=f"Лимит тарифа {limit.upper()}: {n} сайт(ов). "
@@ -873,7 +905,10 @@ async def api_monitor_add(request: Request, body: SiteIn):
     async with _SEM:
         try:
             site = await monitor_engine.add_site(url, body.interval_h, body.competitors,
-                                                 owner, crawl_weekly=body.crawl_weekly)
+                                                 owner, crawl_weekly=body.crawl_weekly,
+                                                 max_owned=max_owned)
+        except monitor_engine.LimitError as e:
+            raise HTTPException(status_code=402, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -885,18 +920,14 @@ async def api_monitor_add(request: Request, body: SiteIn):
 async def api_monitor_check(request: Request, body: SiteId):
     """Ручная внеплановая проверка «сейчас»."""
     user = require_user(request)
-    data = monitor_engine._load()
-    site = next((s for s in data["sites"] if s["id"] == body.id), None)
-    if not site:
-        raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
-    if user["role"] != "admin" and site.get("owner") != user["email"]:
-        raise HTTPException(status_code=403, detail="Это сайт другого клиента.")
+    _own_site(user, body.id)
     async with _SEM:
         try:
-            await monitor_engine.check_site(site)
+            await monitor_engine.check_site(body.id)
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Проверка не удалась: {type(e).__name__}")
-    monitor_engine._save(data)          # тот же dict, что мутировал check_site
     return JSONResponse(_list_for(user))
 
 
@@ -905,16 +936,12 @@ async def api_monitor_crawl(request: Request, body: SiteId):
     """Полный обход сайта «сейчас» (этап G): BFS-краулер с капом по тарифу
     владельца и дифф-алертами против прошлого обхода."""
     user = require_user(request)
-    site = next((s for s in monitor_engine._load()["sites"] if s["id"] == body.id), None)
-    if not site:
-        raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
-    if user["role"] != "admin" and site.get("owner") != user["email"]:
-        raise HTTPException(status_code=403, detail="Это сайт другого клиента.")
+    _own_site(user, body.id)
     async with _SEM:
         try:
             rep = await monitor_engine.run_crawl(body.id)
         except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            raise HTTPException(status_code=409, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Обход не удался: {type(e).__name__}")
     s = rep["summary"]
@@ -926,14 +953,8 @@ async def api_monitor_crawl(request: Request, body: SiteId):
 def api_monitor_crawl_mode(request: Request, body: SiteCrawlMode):
     """Включить/выключить еженедельный автоматический обход сайта."""
     user = require_user(request)
-    data = monitor_engine._load()
-    site = next((s for s in data["sites"] if s["id"] == body.id), None)
-    if not site:
-        raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
-    if user["role"] != "admin" and site.get("owner") != user["email"]:
-        raise HTTPException(status_code=403, detail="Это сайт другого клиента.")
-    site["crawl_weekly"] = body.on
-    monitor_engine._save(data)
+    _own_site(user, body.id)
+    monitor_engine.set_crawl_weekly(body.id, body.on)
     return JSONResponse(_list_for(user))
 
 
@@ -1083,11 +1104,38 @@ def _session_response(request: Request, email: str, extra: dict | None = None) -
     return resp
 
 
+LOGIN_MAX_FAILS_EMAIL = 5          # неверных паролей на один email за окно
+LOGIN_MAX_FAILS_IP = 20            # неверных паролей с одного IP за окно
+LOGIN_WINDOW_S = 15 * 60
+
+
+def client_ip(request: Request) -> str:
+    """IP клиента (за Caddy uvicorn с --proxy-headers подставляет реальный)."""
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def _rate_guard(bucket: str, limit: int, window_s: int, msg: str) -> None:
+    if not ratelimit.allow(bucket, limit, window_s):
+        raise HTTPException(status_code=429, detail=msg,
+                            headers={"Retry-After": str(window_s)})
+
+
 @app.post("/api/auth/login")
 def api_auth_login(request: Request, body: LoginIn):
     email = auth_engine._norm(body.email)
+    ip = client_ip(request)
+    b_email, b_ip = f"login-fail:{email}", f"login-fail-ip:{ip}"
+    if (ratelimit.hits(b_email, LOGIN_WINDOW_S) >= LOGIN_MAX_FAILS_EMAIL
+            or ratelimit.hits(b_ip, LOGIN_WINDOW_S) >= LOGIN_MAX_FAILS_IP):
+        raise HTTPException(status_code=429,
+                            detail="Слишком много неудачных попыток входа — подождите 15 минут "
+                                   "или восстановите пароль.",
+                            headers={"Retry-After": str(LOGIN_WINDOW_S)})
     if not auth_engine.check_credentials(body.email, body.password):
+        ratelimit.add(b_email)
+        ratelimit.add(b_ip)
         raise HTTPException(status_code=401, detail="Неверный email или пароль.")
+    ratelimit.clear(b_email)
     # 2FA (этап H): сессия выдаётся только после кода из приложения
     if auth_engine.twofa_enabled(email):
         return JSONResponse({"need_2fa": True, "tmp": auth_engine.token_new("2fa", email, 5)})
@@ -1233,7 +1281,9 @@ def api_auth_password(request: Request, body: PasswordIn):
         auth_engine.set_password(user["email"], body.old, body.new)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"ok": True, "message": "Пароль изменён."}
+    # остальные сессии (другие устройства) завершаются, текущая остаётся
+    auth_engine.drop_sessions(user["email"], keep=request.cookies.get("sid", ""))
+    return {"ok": True, "message": "Пароль изменён. Остальные устройства разлогинены."}
 
 
 @app.post("/api/auth/forgot")
@@ -1250,7 +1300,9 @@ def api_auth_forgot(request: Request, body: EmailIn):
                                    "SMTP_PORT/SMTP_USER/SMTP_PASS в keys.env. Пока админ может "
                                    "назначить вам пароль (карточка «Клиенты» → POST /api/users/setpw).")
     email = body.email.strip().lower()
-    if not auth_engine.user_exists(email):
+    _rate_guard(f"forgot-ip:{client_ip(request)}", 5, 3600,
+                "Слишком много запросов на восстановление — попробуйте через час.")
+    if not ratelimit.allow(f"forgot:{email}", 3, 3600) or not auth_engine.user_exists(email):
         return {"ok": True,
                 "message": "Если такой email зарегистрирован, письмо со ссылкой отправлено."}
     token = auth_engine.token_new("reset", email, ttl_min=60)
@@ -1269,8 +1321,10 @@ def api_auth_forgot(request: Request, body: EmailIn):
 
 
 @app.post("/api/auth/reset")
-def api_auth_reset(body: ResetIn):
+def api_auth_reset(request: Request, body: ResetIn):
     """Смена пароля по одноразовой ссылке. Эндпоинт открытый — токен сам является ключом."""
+    _rate_guard(f"reset-ip:{client_ip(request)}", 20, 3600,
+                "Слишком много попыток — попробуйте через час.")
     email = auth_engine.token_take("reset", body.token)
     if not email:
         raise HTTPException(status_code=400,
@@ -1328,9 +1382,7 @@ def api_users_remove(request: Request, body: UserEmail):
     if not removed:
         raise HTTPException(status_code=404, detail="Такого пользователя нет.")
     # его сайты возвращаются в пул «без владельца» — данные не теряются
-    for s in monitor_engine._load()["sites"]:
-        if s.get("owner") == body.email.strip().lower():
-            monitor_engine.assign_site(s["id"], "")
+    monitor_engine.unassign_owner(body.email.strip().lower())
     return {"ok": True}
 
 
@@ -1391,9 +1443,9 @@ async def api_billing_checkout(request: Request, body: CheckoutIn):
 
 @app.get("/api/billing/confirm")
 async def api_billing_confirm(request: Request, ref: str = Query(..., max_length=64)):
-    require_user(request)
+    user = require_user(request)
     try:
-        return await billing_engine.confirm(ref)
+        return await billing_engine.confirm(ref, user)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -1543,9 +1595,12 @@ async def api_semantic(request: Request, body: SemanticReq):
         u = body.url.strip()
         u = u if u.startswith(("http://", "https://")) else "https://" + u
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=20) as cli:
+            await netguard.check_url(u)
+            async with netguard.client(follow_redirects=True, timeout=20) as cli:
                 res = await audit_engine.fetch_page(cli, u)
             seed = _seed_from_title(res.get("html", "")) if res.get("status") == 200 else ""
+        except netguard.Blocked as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502,
                                 detail=f"Сайт недоступен: {type(e).__name__}")

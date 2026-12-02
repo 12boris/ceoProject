@@ -26,7 +26,7 @@ crawl_engine.py — полный обход сайта (этап F): BFS-кра�
 """
 
 import asyncio
-import ipaddress
+import netguard
 import re
 import time
 from collections import Counter, deque
@@ -269,18 +269,11 @@ async def crawl(url: str, cap: int, client: httpx.AsyncClient | None = None) -> 
         raise ValueError("Некорректный URL: " + url)
     if parsed.path in ("", "/"):                     # главная — в канонической форме со «/»
         url = f"{parsed.scheme}://{parsed.netloc}/"
-    host = parsed.netloc.split("@")[-1].split(":")[0].lower()
-    try:
-        if ipaddress.ip_address(host).is_private:
-            raise ValueError("Приватные адреса запрещены")   # та же защита, что в аудите
-    except ValueError as e:
-        if "запрещены" in str(e):
-            raise
-        pass  # обычный домен — ок
+    await netguard.check_url(url)                    # та же SSRF-защита, что в аудите
     cap = max(1, min(int(cap), tariffs.TARIFFS["agency"]["crawl_pages"]))
     started = time.perf_counter()
     if client is None:
-        async with httpx.AsyncClient(limits=httpx.Limits(max_connections=10)) as own:
+        async with netguard.client(limits=httpx.Limits(max_connections=10), timeout=5.0) as own:
             data = await _crawl(own, url, cap, started)
     else:
         data = await _crawl(client, url, cap, started)

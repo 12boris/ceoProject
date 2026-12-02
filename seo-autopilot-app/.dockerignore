@@ -1,0 +1,13 @@
+.venv
+__pycache__
+*.pyc
+tests
+.pytest_cache
+keys.env
+*.db
+monitor.json
+positions.json
+audit_log.jsonl
+admin_password.txt
+_out
+data

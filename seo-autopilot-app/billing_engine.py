@@ -87,9 +87,16 @@ async def yookassa_webhook(event: dict) -> dict:
         return {"ok": False, "message": f"ЮKassa недоступна: HTTP {r.status_code}"}
     if r.json().get("status") != "succeeded":
         return {"ok": True, "paid": False, "message": "статус у ЮKassa ещё не succeeded"}
+    if not auth_engine.payment_claim(p["ref"]):          # confirm успел раньше
+        return {"ok": True, "already": True}
     until = auth_engine.mark_paid(p["email"], p["tariff"])
-    auth_engine.payment_mark(p["ref"], "paid")
+    on_paid(p, r.json())
     return {"ok": True, "paid": True, "tariff": p["tariff"], "email": p["email"], "until": until}
+
+
+def on_paid(payment: dict, provider_obj: dict) -> None:
+    """Хук после успешной активации платежа (автоплатёж, уведомления)."""
+    return None
 
 
 def _stripe_price_id(tariff: str) -> str:
@@ -188,9 +195,12 @@ async def _yookassa_checkout(tariff: str, t: dict, email: str, base_url: str) ->
 # ══════════════════════════════════════════════════════════════════════════════
 # 2. ПОДТВЕРЖДЕНИЕ (polling реального статуса у провайдера)
 # ══════════════════════════════════════════════════════════════════════════════
-async def confirm(ref: str) -> dict:
-    """Спрашивает у API провайдера статус платежа; оплачен → активация тарифа."""
+async def confirm(ref: str, user: dict | None = None) -> dict:
+    """Спрашивает у API провайдера статус платежа; оплачен → активация тарифа.
+    user — кто спрашивает: чужие платежи (кроме админа) не показываем."""
     p = auth_engine.payment_get(ref)
+    if p and user and user.get("role") != "admin" and p["email"] != user.get("email"):
+        p = None
     if not p:
         raise ValueError("Такой платёж не найден — вернитесь в кабинет и начните оплату заново.")
     if p["status"] == "paid":
@@ -203,20 +213,24 @@ async def confirm(ref: str) -> dict:
                               headers={"Authorization": f"Bearer {k['stripe']}"})
         if r.status_code != 200:
             raise ValueError(f"Stripe недоступен: HTTP {r.status_code}")
-        paid = r.json().get("payment_status") == "paid"
+        body = r.json()
+        paid = body.get("payment_status") == "paid"
     elif p["provider"] == "yookassa":
         async with httpx.AsyncClient(timeout=30, auth=(k["yookassa_shop"], k["yookassa_secret"])) as cli:
             r = await cli.get(f"{YOOKASSA_API}/payments/{p['provider_ref']}")
         if r.status_code != 200:
             raise ValueError(f"ЮKassa недоступна: HTTP {r.status_code}")
-        paid = r.json().get("status") == "succeeded"
+        body = r.json()
+        paid = body.get("status") == "succeeded"
     else:
         raise ValueError("Неизвестный провайдер платежа.")
 
     if not paid:
         return {"ok": False, "message": "Платёж ещё не прошёл — попробуйте через минуту."}
+    if not auth_engine.payment_claim(ref):                # webhook успел раньше
+        return {"ok": True, "tariff": p["tariff"], "email": p["email"], "already": True}
     until = auth_engine.mark_paid(p["email"], p["tariff"])
-    auth_engine.payment_mark(ref, "paid")
+    on_paid(p, body)
     return {"ok": True, "tariff": p["tariff"], "email": p["email"], "until": until}
 
 
@@ -249,13 +263,21 @@ def subscription_set_status(sub_id: str, status: str) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 # 4. WEBHOOK STRIPE (для продакшн-сервера; на localhost не долетает)
 # ══════════════════════════════════════════════════════════════════════════════
-def stripe_verify_signature(payload: bytes, header: str, secret: str) -> bool:
-    """Проверка заголовка Stripe-Signature: v1 = HMAC-SHA256("{t}.{payload}")."""
+STRIPE_TOLERANCE_S = 300      # как в официальных SDK: старше 5 минут — повтор (replay)
+
+
+def stripe_verify_signature(payload: bytes, header: str, secret: str,
+                            tolerance: int = STRIPE_TOLERANCE_S) -> bool:
+    """Проверка заголовка Stripe-Signature: v1 = HMAC-SHA256("{t}.{payload}"),
+    плюс свежесть метки времени t (защита от повторной отправки события)."""
+    import time
     try:
-        parts = dict(p.split("=", 1) for p in header.split(","))
-        ts = parts["t"].strip()
-        sigs = [v.strip() for v in parts["v1"].split(",")]
-    except (KeyError, ValueError, AttributeError):
+        items = [p.split("=", 1) for p in header.split(",")]
+        ts = next(v.strip() for k, v in items if k.strip() == "t")
+        sigs = [v.strip() for k, v in items if k.strip() == "v1"]
+        if not sigs or abs(time.time() - int(ts)) > tolerance:
+            return False
+    except (StopIteration, ValueError, AttributeError):
         return False
     expected = hmac.new(secret.encode(), f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
     return any(hmac.compare_digest(expected, s) for s in sigs)
@@ -281,8 +303,9 @@ async def handle_stripe_webhook(payload: bytes, signature: str) -> dict:
         sub_id = obj.get("subscription")
         if sub_id:
             subscription_upsert(sub_id, p["email"], p["tariff"], "active")
+        if not auth_engine.payment_claim(p["ref"]):      # confirm успел раньше
+            return {"ok": True, "already": True}
         until = auth_engine.mark_paid(p["email"], p["tariff"])
-        auth_engine.payment_mark(p["ref"], "paid")
         return {"ok": True, "activated": p["tariff"], "email": p["email"], "until": until[:10]}
 
     if t == "invoice.paid":
