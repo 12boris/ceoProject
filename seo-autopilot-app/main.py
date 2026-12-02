@@ -123,6 +123,7 @@ import httpx
 
 import logging
 
+import backup
 import config
 import netguard
 import tenancy
@@ -156,6 +157,8 @@ audit_engine.DFS_API_KEY = os.getenv("DFS_API_KEY", "").strip()
 ai_engine.GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 ai_engine.OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 
+import logging_setup
+logging_setup.setup()
 log = logging.getLogger("seoap")
 APP_VERSION = "4.0"                     # и в /api/health, и в шапке UI (этап Q)
 app = FastAPI(title="SEO-Автопилот API", version=APP_VERSION)
@@ -431,6 +434,14 @@ if _origins:
 app.add_middleware(GZipMiddleware, minimum_size=1024)      # HTML/JS/JSON сжимаются в 4–6 раз
 
 
+@app.exception_handler(Exception)
+async def _unhandled(request: Request, exc: Exception):
+    """Неожиданная ошибка: полный traceback — в журнал (и Sentry), клиенту —
+    короткий ответ без внутренностей сервера."""
+    log.exception("Необработанная ошибка %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "Внутренняя ошибка сервера — мы уже знаем о ней."}, status_code=500)
+
+
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     """Базовые защитные заголовки — даже если перед приложением нет Caddy.
@@ -679,7 +690,15 @@ def zipfix_download(rid: str):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True,
+    db_ok = True
+    try:
+        con = auth_engine._conn()
+        con.execute("SELECT 1")
+        con.close()
+    except Exception:
+        log.exception("База недоступна")
+        db_ok = False
+    return {"ok": db_ok, "db": db_ok,
             "version": APP_VERSION,               # UI показывает у логотипа (этап N)
             "psi_key": bool(audit_engine.PSI_API_KEY),
             "llm": ai_engine.provider_name(),
@@ -850,6 +869,7 @@ async def start_scheduler():
     asyncio.create_task(tg_engine.link_loop())
     asyncio.create_task(pos_engine.track_loop())
     asyncio.create_task(reports_engine.reports_loop())
+    asyncio.create_task(backup.backup_loop())
 
 
 @app.get("/api/audit")

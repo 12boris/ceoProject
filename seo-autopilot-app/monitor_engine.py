@@ -53,6 +53,7 @@ import httpx
 import audit_engine
 import auth_engine
 import crawl_engine
+import jsonstore
 import tariffs
 import tenancy
 import tg_engine
@@ -79,21 +80,14 @@ log = logging.getLogger("seoap.monitor")
 # 1. РЕЕСТР (атомарная запись, никто не читает битый файл)
 # ══════════════════════════════════════════════════════════════════════════════
 def _load() -> dict:
-    if STORE.exists():
-        try:
-            # encoding обязателен: на Windows умолчание — cp1251, и тексты алертов
-            # со «→»/«✓» падают с «charmap can't encode» (баг с пользовательского скрина)
-            return json.loads(STORE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"sites": []}
+    # битый файл не превращается в пустой реестр (см. jsonstore) — иначе
+    # следующая запись затёрла бы все сайты
+    return jsonstore.load(STORE, {"sites": []})
 
 
 def _save(data: dict) -> None:
     with _FILE_LOCK:
-        tmp = STORE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(STORE)
+        jsonstore.save(STORE, data)
 
 
 def _update(fn):

@@ -260,3 +260,43 @@ def test_stripe_webhook_rejects_replay(client, monkeypatch):
     fresh = _stripe_sig(payload, "whsec_test", int(time.time()))
     r = client.post("/api/billing/webhook/stripe", content=payload, headers={"stripe-signature": fresh})
     assert r.status_code == 200
+
+
+# ── реестр не затирается при повреждении файла ─────────────────────────────
+def test_corrupt_monitor_json_is_not_wiped(app, site, admin):
+    import jsonstore
+    admin.post("/api/monitor/add", json={"url": site + "/", "interval_h": 24})
+    admin.post("/api/monitor/add", json={"url": site + "/about", "interval_h": 24})
+    good = monitor_engine.STORE.read_text(encoding="utf-8")
+    monitor_engine.STORE.write_text(good[:len(good) // 2], encoding="utf-8")   # обрыв записи
+    sites = monitor_engine._load()["sites"]
+    assert len(sites) >= 1                              # восстановлено из .bak, не пусто
+    assert list(monitor_engine.STORE.parent.glob("monitor.json.corrupt-*"))
+    # нет ни файла, ни бэкапа в читаемом виде — ошибка вместо пустого реестра
+    monitor_engine.STORE.write_text("{broken", encoding="utf-8")
+    monitor_engine.STORE.with_suffix(".json.bak").write_text("{broken", encoding="utf-8")
+    with pytest.raises(jsonstore.StoreError):
+        monitor_engine._load()
+
+
+def test_backup_archive(app, admin, site):
+    import tarfile
+    import backup
+    admin.post("/api/monitor/add", json={"url": site + "/", "interval_h": 24})
+    p = backup.make_backup(keep=2)
+    names = tarfile.open(p).getnames()
+    assert "auth.db" in names and "monitor.json" in names
+    for _ in range(3):
+        backup.make_backup(keep=2)
+    assert len(list(backup.backup_dir().glob("seoap-*.tar.gz"))) == 2
+
+
+def test_unhandled_error_is_generic_500(app, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    monkeypatch.setattr(main.monitor_engine, "list_sites", lambda *a: 1 / 0)
+    c = TestClient(app, raise_server_exceptions=False)
+    from conftest import login, ADMIN
+    login(c, *ADMIN)
+    r = c.get("/api/monitor")
+    assert r.status_code == 500 and "ZeroDivision" not in r.text

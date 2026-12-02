@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import config
+import jsonstore
 import secretbox
 import json
 import secrets
@@ -44,16 +45,11 @@ def _empty() -> dict:
 
 
 def load() -> dict:
-    try:
-        return json.loads(STORE.read_text(encoding="utf-8"))
-    except Exception:
-        return _empty()
+    return jsonstore.load(STORE, _empty())
 
 
 def save(data: dict) -> None:
-    tmp = STORE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(STORE)
+    jsonstore.save(STORE, data)
 
 
 def user(email: str) -> dict:

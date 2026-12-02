@@ -59,9 +59,18 @@ RECOVERY_N = 8          # одноразовых кодов восстановл
 # ══════════════════════════════════════════════════════════════════════════════
 # 1. БАЗА
 # ══════════════════════════════════════════════════════════════════════════════
+_WAL_DONE: set = set()
+
+
 def _conn() -> sqlite3.Connection:
     con = sqlite3.connect(DB, timeout=10)
     con.row_factory = sqlite3.Row
+    if str(DB) not in _WAL_DONE:            # WAL: чтения не ждут записей (несколько воркеров)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
+        _WAL_DONE.add(str(DB))
     con.executescript("""
     CREATE TABLE IF NOT EXISTS users(
         email TEXT PRIMARY KEY, pw TEXT NOT NULL, role TEXT NOT NULL,

@@ -1,0 +1,50 @@
+# Автотесты SEO-Автопилота: API (pytest) и браузер (Playwright) на каждый push и PR.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: seo-autopilot-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: seo-autopilot-app/requirements.txt
+      - name: Шрифты с кириллицей для PDF
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: api
+    defaults:
+      run:
+        working-directory: seo-autopilot-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: seo-autopilot-app/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: pip install -r requirements.txt
+      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - run: SHOTS=${{ github.workspace }}/shots bash tests/e2e/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshots
+          path: shots
+          if-no-files-found: ignore

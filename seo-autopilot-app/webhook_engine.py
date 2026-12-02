@@ -21,6 +21,7 @@ webhook_engine.py — webhook-режим для интеграций (этап M
 """
 
 import config
+import logging
 import netguard
 import hashlib
 import hmac
@@ -33,6 +34,7 @@ import time
 from pathlib import Path
 
 STORE = config.data_path("webhooks.db")
+log = logging.getLogger("seoap.webhooks")
 MAX_HOOKS = 5
 MAX_QUEUE = 50
 TIMEOUT_S = 8.0
@@ -127,7 +129,7 @@ def _set_status(hid: str, status: str) -> None:
         con.commit()
         con.close()
     except Exception:
-        pass
+        log.warning("Вебхуки: служебная операция не удалась", exc_info=True)
 
 
 async def dispatch(event: dict, site_agency: str | None = None,
@@ -183,7 +185,7 @@ def _enqueue(hook_id: str, body: bytes) -> None:
         con.commit()
         con.close()
     except Exception:
-        pass
+        log.warning("Вебхуки: служебная операция не удалась", exc_info=True)
 
 
 def pending_count() -> int:
@@ -234,7 +236,7 @@ async def retry_due() -> list:
                     con.commit()
                     con.close()
                 except Exception:
-                    pass
+                    log.warning("Вебхуки: служебная операция не удалась", exc_info=True)
     return out
 
 
@@ -248,7 +250,7 @@ def _drop_retry(rid: int, status: str) -> None:
         if hook:
             _set_status(hook["hook_id"], status)
     except Exception:
-        pass
+        log.warning("Вебхуки: служебная операция не удалась", exc_info=True)
 
 
 async def retry_loop():
@@ -257,7 +259,7 @@ async def retry_loop():
         try:
             await retry_due()
         except Exception:
-            pass
+            log.exception("Очередь ретраев вебхуков упала")
         await asyncio.sleep(20)
 
 
