@@ -34,6 +34,9 @@ def _reset_data(tmp: Path):
     webhook_engine.STORE = tmp / "webhooks.db"
     audit_engine.LOG_FILE = tmp / "audit_log.jsonl"
     main._OUT = tmp / "_out"
+    import config, secretbox
+    config.DATA_DIR = tmp
+    secretbox.reset_cache()
     main._OUT.mkdir(exist_ok=True)
     main._2FA_TRIES.clear()
     main._STATUS_HITS.clear()

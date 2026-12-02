@@ -529,7 +529,7 @@ def digest_eml(d: dict, to: str = "") -> bytes:
     return msg.as_bytes()
 
 
-def send_email(to: str, subject: str, text: str) -> str:
+def send_email(to: str, subject: str, text: str, attachments: list | None = None) -> str:
     """Общая отправка письма через SMTP_* из keys.env (дайджест, сброс пароля).
 
     Без ключей — честный ValueError с подсказкой.
@@ -545,6 +545,11 @@ def send_email(to: str, subject: str, text: str) -> str:
     msg["To"] = to
     msg["Date"] = formatdate(localtime=False)
     msg.attach(MIMEText(text, "plain", "utf-8"))
+    for name, data, mime in attachments or []:          # (имя файла, байты, тип)
+        from email.mime.application import MIMEApplication
+        part = MIMEApplication(data, _subtype=mime.split("/")[-1])
+        part.add_header("Content-Disposition", "attachment", filename=name)
+        msg.attach(part)
     port = int(os.getenv("SMTP_PORT", "587").strip() or 587)
     with smtplib.SMTP(host, port) as srv:
         srv.starttls()

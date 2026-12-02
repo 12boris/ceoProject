@@ -31,7 +31,8 @@ UA = {"User-Agent": "SEO-avtopilot/1.6 (+audit bot)"}
 def _token() -> str:
     import os
     import auth_engine
-    tok = (auth_engine.get_setting("wm_token") or os.getenv("YK_WM_TOKEN", "")).strip()
+    import secretbox
+    tok = (secretbox.open_(auth_engine.get_setting("wm_token")) or os.getenv("YK_WM_TOKEN", "")).strip()
     if not tok:
         raise ValueError("OAuth-токен Вебмастера не задан — сохраните его в карточке «Яндекс.Вебмастер».")
     return tok

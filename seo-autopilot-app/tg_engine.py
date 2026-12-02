@@ -87,6 +87,7 @@ def client_settings(email: str) -> dict:
     u = auth_engine.user_row(email) or {}
     return {"email": u.get("notify_email") or email, "email_on": bool(u.get("notify_email_on", 1)),
             "telegram_linked": bool(u.get("tg_chat")), "telegram_on": bool(u.get("notify_tg_on", 1)),
+            "reports_on": bool(u.get("reports_on", 1)),
             "email_available": smtp_configured(), "telegram_available": bot_configured()}
 
 

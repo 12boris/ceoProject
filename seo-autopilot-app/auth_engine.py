@@ -121,9 +121,14 @@ _MIGRATIONS = (
     "ALTER TABLE users ADD COLUMN notify_tg_on INTEGER NOT NULL DEFAULT 1",
     # 4.0: мультиарендность — клиент, которого ведёт агентство (email агентства)
     "ALTER TABLE users ADD COLUMN agency TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN reports_on INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE payments ADD COLUMN paid_at TEXT NOT NULL DEFAULT ''",
+    """CREATE TABLE IF NOT EXISTS api_keys(
+        id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+        key_hash TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, created TEXT NOT NULL,
+        last_used TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS invoices(
         id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT UNIQUE NOT NULL,
         email TEXT NOT NULL, tariff TEXT NOT NULL, months INTEGER NOT NULL,
@@ -259,7 +264,7 @@ def remove_user(email: str) -> bool:
         raise ValueError("Нельзя удалить встроенного администратора.")
     con = _conn()
     cur = con.execute("DELETE FROM users WHERE email=?", (email,))
-    for table in ("sessions", "tokens", "recovery"):
+    for table in ("sessions", "tokens", "recovery", "api_keys"):
         con.execute(f"DELETE FROM {table} WHERE email=?", (email,))
     con.commit()
     con.close()
@@ -460,7 +465,7 @@ def update_user(email: str, **fields) -> None:
     allowed = {"autopay_method", "autopay_title", "autopay_months", "autopay_fails",
                "autopay_last", "consent_at", "consent_ip", "verified", "trial_until",
                "tariff", "paid_until", "notify_email", "notify_email_on", "tg_chat",
-               "notify_tg_on", "agency"}
+               "notify_tg_on", "agency", "reports_on"}
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"Нельзя менять поля: {', '.join(sorted(bad))}")
@@ -719,3 +724,68 @@ def delete_setting(key: str) -> None:
 def twofa_enforced() -> bool:
     """«Требовать 2FA для всех кабинетов» — флаг, который задаёт админ (этап J)."""
     return get_setting("2fa_enforce") == "1"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. API-КЛЮЧИ (4.0): доступ к API без браузера — заголовок
+#    Authorization: Bearer seoap_…  (или X-API-Key). Храним только sha256.
+# ══════════════════════════════════════════════════════════════════════════════
+API_KEY_PREFIX = "seoap_"
+MAX_API_KEYS = 5
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def api_key_new(email: str, name: str = "") -> dict:
+    email = _norm(email)
+    con = _conn()
+    n = con.execute("SELECT COUNT(*) AS n FROM api_keys WHERE email=?", (email,)).fetchone()["n"]
+    if n >= MAX_API_KEYS:
+        con.close()
+        raise ValueError(f"Не больше {MAX_API_KEYS} ключей — удалите ненужный.")
+    key = API_KEY_PREFIX + secrets.token_urlsafe(30)
+    row = {"id": secrets.token_hex(6), "name": (name or "").strip()[:60], "prefix": key[:12],
+           "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    con.execute("INSERT INTO api_keys(id, email, name, key_hash, prefix, created) VALUES(?,?,?,?,?,?)",
+                (row["id"], email, row["name"], _key_hash(key), row["prefix"], row["created"]))
+    con.commit()
+    con.close()
+    return row | {"key": key}                   # сам ключ — только здесь, один раз
+
+
+def api_keys_list(email: str) -> list:
+    con = _conn()
+    rows = con.execute("SELECT id, name, prefix, created, last_used FROM api_keys WHERE email=? "
+                       "ORDER BY created", (_norm(email),)).fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def api_key_delete(email: str, kid: str) -> bool:
+    con = _conn()
+    cur = con.execute("DELETE FROM api_keys WHERE id=? AND email=?", (kid, _norm(email)))
+    con.commit()
+    con.close()
+    return cur.rowcount > 0
+
+
+def api_key_user(key: str) -> dict | None:
+    """Ключ → пользователь (как validate_session) или None."""
+    if not key or not key.startswith(API_KEY_PREFIX) or len(key) > 100:
+        return None
+    con = _conn()
+    row = con.execute("SELECT id, email, last_used FROM api_keys WHERE key_hash=?",
+                      (_key_hash(key),)).fetchone()
+    if not row:
+        con.close()
+        return None
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if row["last_used"][:16] != now[:16]:          # не пишем в базу на каждый запрос
+        con.execute("UPDATE api_keys SET last_used=? WHERE id=?", (now, row["id"]))
+        con.commit()
+    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users WHERE email=?", (row["email"],)).fetchone()
+    con.close()
+    return user_info(dict(user)) if user else None

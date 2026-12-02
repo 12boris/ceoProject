@@ -1048,6 +1048,16 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
         <div class="btn-cap" style="width:100%"><b>▶</b> Секрет выдаётся один раз при подписке — проверяйте на приёмнике: hex(hmac_sha256(секрет, тело)). Ошибки доставки не роняют мониторинг, статус последней попытки виден в списке. До 5 URL.</div>
         <div class="ai-note" id="whMsg"></div>
       </div>
+      <details id="keysBox" style="margin-top:12px">
+        <summary class="ai-copy" style="cursor:pointer">API-ключи</summary>
+        <div class="note" style="margin-top:8px">Доступ к API без браузера: заголовок <code>Authorization: Bearer seoap_…</code> — те же права, что у вашего кабинета (аудит, мониторинг, отчёты, клиенты). Документация — <a href="/docs" target="_blank">/docs</a>. Ключ показывается один раз; пароль, 2FA и удаление кабинета ключом изменить нельзя.</div>
+        <div class="zip-form" style="margin-top:8px">
+          <input type="text" id="keyName" class="zip-domain" placeholder="название (например, CRM)" spellcheck="false">
+          <button class="ai-copy" id="keyAddBtn" type="button">создать ключ</button>
+          <div id="keyList" style="width:100%"></div>
+          <div class="ai-note" id="keyMsg"></div>
+        </div>
+      </details>
     </div>
 <div class="card" id="statusCard" style="display:none">
       <div class="card-head"><h2>Публичный статус</h2><span class="tag">этап N · ссылка без входа</span></div>
@@ -1131,6 +1141,18 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
         <div class="ai-note" id="posMsg"></div>
         <div id="posOut" style="width:100%"></div>
       </div>
+      <details id="trkBox" style="margin-top:12px" open>
+        <summary class="ai-copy" style="cursor:pointer">отслеживание запросов · каждый день <span class="chip" id="trkLimit"></span></summary>
+        <div class="note" style="margin-top:8px">Список запросов проверяется автоматически раз в сутки тем же ключом Search API и тем же регионом и глубиной, что выбраны выше. Видно позицию, изменение за сутки и историю.</div>
+        <div class="zip-form" style="margin-top:8px">
+          <textarea id="trkQueries" class="zip-domain" rows="4" placeholder="запросы — по одному в строке" style="width:100%;resize:vertical"></textarea>
+          <button class="ai-copy" id="trkAdd" type="button">добавить в отслеживание (домен — из поля выше)</button>
+          <button class="ai-copy" id="trkRun" type="button">проверить сейчас</button>
+          <a class="ai-copy" href="/api/pos/tracked.csv" download>CSV ↓</a>
+          <div class="ai-note" id="trkMsg"></div>
+          <div id="trkList" style="width:100%"></div>
+        </div>
+      </details>
     </div></div>
     <div class="col"><div class="card" id="icsCard">
       <div class="card-head"><h2>ИКС · мониторинг</h2><span class="tag">V3.4 · динамика ИКС · без ключей</span></div>
@@ -1358,6 +1380,17 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
       <div class="note" style="margin-top:8px">Оплачивая тариф, вы принимаете условия <a href="/legal/offer" target="_blank">оферты</a>.</div>
       <div class="ai-note" id="billMsg"></div>
     </div>
+      <div class="card" id="yaCard" style="display:none">
+      <div class="card-head"><h2>Метрика и Вебмастер</h2><span class="tag" id="yaTag">Яндекс · ваш аккаунт</span></div>
+      <div class="note">Подключите свой аккаунт Яндекса — увидите трафик из Метрики (в том числе из поиска) и ИКС ваших сайтов из Вебмастера прямо в кабинете. Доступ только на чтение статистики; отключить можно в любой момент.</div>
+      <div class="ai-row" style="margin-top:8px"><button class="ai-copy" id="yaConnect" type="button">подключить Яндекс</button><button class="ai-copy" id="yaDisconnect" type="button" style="display:none">отключить</button></div>
+      <div id="yaBody" style="display:none;margin-top:10px">
+        <select id="yaCounter" class="zip-domain" style="max-width:420px"></select>
+        <div id="yaStats" style="margin-top:8px"></div>
+        <div id="yaHosts" style="margin-top:8px"></div>
+      </div>
+      <div class="ai-note" id="yaMsg"></div>
+    </div>
       <div class="card" id="notifyCard" style="display:none">
       <div class="card-head"><h2>Уведомления</h2><span class="tag">алерты по вашим сайтам</span></div>
       <div class="note">Куда присылать алерты, когда у ваших сайтов падает балл, появляются битые страницы или noindex.</div>
@@ -1365,6 +1398,7 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
         <label class="chk" style="width:100%"><input type="checkbox" id="ntEmailOn"> на email</label>
         <input type="email" id="ntEmail" class="zip-domain" placeholder="email для алертов (по умолчанию — email кабинета)" spellcheck="false">
         <label class="chk" style="width:100%"><input type="checkbox" id="ntTgOn"> в Telegram <span class="chip" id="ntTgState"></span></label>
+        <label class="chk" style="width:100%"><input type="checkbox" id="ntReports"> еженедельный дайджест и ежемесячный PDF-отчёт на email</label>
         <div class="ai-row" style="width:100%"><button class="ai-copy" type="button" id="ntTgLink">подключить Telegram</button><button class="ai-copy" type="button" id="ntTgUnlink" style="display:none">отвязать</button><button class="ai-copy" type="button" id="ntTest">тест</button></div>
         <button class="ai-copy" type="submit">сохранить</button>
       </form>
@@ -2897,12 +2931,14 @@ function applyRole(){
   $('#billingCard').style.display = ME.role === 'admin' || ME.managed ? 'none' : 'block';
   $('#zipCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   loadMon();                                   // сервер сам отфильтрует по роли
+  loadTracked();                               // 4.0: отслеживание позиций
+  if (ME.role !== 'admin') loadYa();           // 4.0: Метрика и Вебмастер клиента
   loadEvents();                                // график событий по дням (этап M)
   loadWh();                                    // список вебхуков (этап M, админ)
   loadTw();
   loadBrand();                                 // витрина клиента / префилл бренда (этап K)
   wsConnect();                                 // живая лента алертов (этап L)
-  if (MGR) loadClients();
+  if (MGR) { loadClients(); loadKeys(); }
   if (ME.role !== 'admin') { if (!ME.managed) loadBilling(); loadNotify(); }
   $('#notifyCard').style.display = ME.role === 'admin' ? 'none' : 'block';
 }
@@ -3089,6 +3125,143 @@ $('#pwForm').addEventListener('submit', async e => {
   } catch (err) { $('#pwMsg').textContent = 'ошибка: ' + err.message; }
 });
 
+/* отслеживание позиций (4.0) */
+async function loadTracked(){
+  try {
+    const r = await fetch(`${api}/api/pos/tracked`);
+    if (!r.ok) return;
+    const d = await r.json();
+    $('#trkLimit').textContent = `${d.items.length} из ${d.limit}`;
+    if (!d.items.length) { $('#trkList').innerHTML = '<div class="note">Запросов пока нет.</div>'; return; }
+    const rows = d.items.map(t => {
+      const dl = t.delta == null ? '<span class="chip">—</span>' : `<span class="chip ${t.delta > 0 ? 'ok' : t.delta < 0 ? 'bad' : ''}">${t.delta > 0 ? '+' : ''}${t.delta}</span>`;
+      return `<tr><td>${esc(t.query)}<br><span class="muted-cell">${esc(t.host)} · lr ${t.lr}</span></td>` +
+        `<td><b>${t.rank ?? (t.checked ? '>' + t.depth : '—')}</b></td><td>${dl}</td>` +
+        `<td class="muted-cell">${esc((t.checked || 'ещё не проверялся').slice(0, 16))}</td>` +
+        `<td><button class="ai-copy" data-trkdel="${esc(t.id)}">×</button></td></tr>`;
+    }).join('');
+    $('#trkList').innerHTML = `<div class="tbl-wrap"><table class="tbl"><tr><th>запрос</th><th>позиция</th><th>за сутки</th><th>проверен</th><th></th></tr>${rows}</table></div>`;
+  } catch (_) {}
+}
+document.addEventListener('click', async e => {
+  if (e.target.id === 'trkAdd') {
+    const queries = $('#trkQueries').value.split('\n').map(x => x.trim()).filter(Boolean);
+    const r = await fetch(`${api}/api/pos/tracked`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({host: $('#posHost').value.trim(), queries, lr: +($('#posRegion').value || 225), depth: +$('#posDepth').value})});
+    const d = await r.json();
+    $('#trkMsg').textContent = r.ok ? `добавлено: ${d.added}${d.skipped ? `, уже были: ${d.skipped}` : ''}` : 'ошибка: ' + d.detail;
+    if (r.ok) { $('#trkQueries').value = ''; loadTracked(); }
+  } else if (e.target.id === 'trkRun') {
+    $('#trkMsg').textContent = 'проверяем…';
+    const r = await fetch(`${api}/api/pos/tracked/run`, {method: 'POST'});
+    const d = await r.json();
+    $('#trkMsg').textContent = r.ok ? `проверено: ${d.checked}${d.errors && d.errors.length ? ' · ошибки: ' + d.errors.join('; ') : ''}` : 'ошибка: ' + d.detail;
+    loadTracked();
+  } else {
+    const del = e.target.closest('[data-trkdel]');
+    if (del) {
+      await fetch(`${api}/api/pos/tracked/delete`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id: del.dataset.trkdel})});
+      loadTracked();
+    }
+  }
+});
+
+/* Яндекс.Метрика и Вебмастер клиента (4.0) */
+function sparkBars(vals){
+  const max = Math.max(1, ...vals), W = 300, H = 46, w = W / Math.max(1, vals.length);
+  return `<svg width="100%" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="max-width:420px;height:46px">` +
+    vals.map((v, i) => `<rect x="${(i * w).toFixed(1)}" y="${(H - v / max * H).toFixed(1)}" width="${Math.max(1, w - 1).toFixed(1)}" height="${(v / max * H).toFixed(1)}" fill="var(--acc)" opacity=".75"/>`).join('') + '</svg>';
+}
+async function loadYa(){
+  try {
+    const d = await (await fetch(`${api}/api/yandex/status`)).json();
+    $('#yaCard').style.display = d.available ? 'block' : 'none';
+    if (!d.available) return;
+    $('#yaConnect').style.display = d.connected ? 'none' : '';
+    $('#yaDisconnect').style.display = d.connected ? '' : 'none';
+    $('#yaBody').style.display = d.connected ? 'block' : 'none';
+    if (!d.connected) return;
+    const cs = d.counters || [];
+    $('#yaCounter').innerHTML = cs.length ? cs.map(c => `<option value="${c.id}">${esc(c.name || c.site)} · ${esc(c.site)} (${c.id})</option>`).join('')
+      : '<option value="">счётчиков Метрики нет</option>';
+    if (cs.length) loadYaStats();
+    const hs = d.hosts || [];
+    $('#yaHosts').innerHTML = hs.length ? `<table class="tbl"><tr><th>сайт в Вебмастере</th><th>ИКС</th><th></th></tr>` +
+      hs.map(h => `<tr><td>${esc(h.name)}${h.verified ? '' : ' <span class="chip">не подтверждён</span>'}</td><td>${h.iks ?? '—'}</td>` +
+        `<td><button class="ai-copy" data-yaiks="${esc(h.host_id)}">обновить ИКС</button></td></tr>`).join('') + '</table>'
+      : `<div class="note">${esc(d.hosts_error || 'Сайтов в Вебмастере нет.')}</div>`;
+  } catch (_) {}
+}
+async function loadYaStats(){
+  const id = $('#yaCounter').value;
+  if (!id) return;
+  $('#yaStats').textContent = 'загружаем статистику…';
+  const r = await fetch(`${api}/api/yandex/metrika?counter=${encodeURIComponent(id)}`);
+  const d = await r.json();
+  if (!r.ok) { $('#yaStats').textContent = 'ошибка: ' + d.detail; return; }
+  $('#yaStats').innerHTML = `<div class="ai-row"><span class="chip ok">визиты: ${d.visits.toLocaleString('ru-RU')}</span>` +
+    `<span class="chip">из поиска: ${d.search_visits.toLocaleString('ru-RU')}</span><span class="chip">посетители: ${d.users.toLocaleString('ru-RU')}</span>` +
+    `<span class="chip">отказы: ${d.bounce}%</span></div>${sparkBars(d.days.map(x => x.search))}` +
+    `<div class="muted-cell">визиты из поиска по дням · ${esc(d.date1)} — ${esc(d.date2)}</div>`;
+}
+document.addEventListener('change', e => { if (e.target.id === 'yaCounter') loadYaStats(); });
+document.addEventListener('click', async e => {
+  if (e.target.id === 'yaConnect') {
+    const r = await fetch(`${api}/api/yandex/oauth/start`);
+    const d = await r.json();
+    if (!r.ok) { $('#yaMsg').textContent = 'ошибка: ' + d.detail; return; }
+    location.href = d.url;
+  } else if (e.target.id === 'yaDisconnect') {
+    await fetch(`${api}/api/yandex/disconnect`, {method: 'POST'}); loadYa();
+  } else {
+    const b = e.target.closest('[data-yaiks]');
+    if (!b) return;
+    const r = await fetch(`${api}/api/yandex/iks`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({host_id: b.dataset.yaiks})});
+    const d = await r.json();
+    $('#yaMsg').textContent = r.ok ? `ИКС: ${d.iks ?? '—'} (записан в историю ИКС)` : 'ошибка: ' + d.detail;
+  }
+});
+(() => {
+  const y = new URLSearchParams(location.search).get('yandex');
+  if (!y) return;
+  history.replaceState(null, '', location.pathname);
+  const t = {ok: 'Яндекс подключён ✓', denied: 'Вы отменили подключение Яндекса.', error: 'Не удалось подключить Яндекс — попробуйте ещё раз.'}[y];
+  if (t) setTimeout(() => { $('#yaMsg').textContent = t; }, 500);
+})();
+
+/* API-ключи (4.0) */
+async function loadKeys(){
+  try {
+    const r = await fetch(`${api}/api/keys`);
+    if (!r.ok) { $('#keysBox').style.display = 'none'; return; }
+    const d = await r.json();
+    $('#keysBox').style.display = '';
+    $('#keyList').innerHTML = d.keys.length ? `<table class="tbl"><tr><th>ключ</th><th>название</th><th>создан</th><th>использован</th><th></th></tr>` +
+      d.keys.map(k => `<tr><td><code>${esc(k.prefix)}…</code></td><td>${esc(k.name)}</td><td>${esc(k.created.slice(0,10))}</td>` +
+        `<td>${esc((k.last_used || '—').slice(0,16).replace('T',' '))}</td><td><button class="ai-copy" data-keydel="${esc(k.id)}">удалить</button></td></tr>`).join('') + '</table>'
+      : '<div class="note">Ключей пока нет.</div>';
+  } catch (_) {}
+}
+document.addEventListener('click', async e => {
+  if (e.target.id === 'keyAddBtn') {
+    const r = await fetch(`${api}/api/keys`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: $('#keyName').value.trim()})});
+    const d = await r.json();
+    if (!r.ok) { $('#keyMsg').textContent = 'ошибка: ' + d.detail; return; }
+    $('#keyMsg').innerHTML = `Ключ (сохраните — повторно не покажем): <code style="user-select:all;word-break:break-all">${esc(d.key)}</code>`;
+    $('#keyName').value = ''; loadKeys();
+    return;
+  }
+  const del = e.target.closest('[data-keydel]');
+  if (del && confirm('Удалить ключ? Интеграции с ним перестанут работать.')) {
+    await fetch(`${api}/api/keys/delete`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: del.dataset.keydel})});
+    loadKeys();
+  }
+});
+
 /* передать сайт клиенту (4.0: админ и агентства) */
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-uassign]');
@@ -3231,6 +3404,7 @@ async function loadNotify(){
     const d = await (await fetch(`${api}/api/notify/settings`)).json();
     $('#ntEmailOn').checked = d.email_on; $('#ntEmail').value = d.email || '';
     $('#ntTgOn').checked = d.telegram_on;
+    $('#ntReports').checked = d.reports_on;
     $('#ntTgState').textContent = d.telegram_linked ? 'подключён' : 'не подключён';
     $('#ntTgLink').style.display = d.telegram_available && !d.telegram_linked ? '' : 'none';
     $('#ntTgUnlink').style.display = d.telegram_linked ? '' : 'none';
@@ -3240,7 +3414,7 @@ async function loadNotify(){
 $('#ntForm').addEventListener('submit', async e => {
   e.preventDefault();
   const r = await fetch(`${api}/api/notify/settings`, {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({email: $('#ntEmail').value.trim(), email_on: $('#ntEmailOn').checked, telegram_on: $('#ntTgOn').checked})});
+    body: JSON.stringify({email: $('#ntEmail').value.trim(), email_on: $('#ntEmailOn').checked, telegram_on: $('#ntTgOn').checked, reports_on: $('#ntReports').checked})});
   $('#ntMsg').textContent = r.ok ? 'Сохранено ✓' : 'ошибка: ' + (await r.json()).detail;
 });
 document.addEventListener('click', async e => {

@@ -11,3 +11,4 @@ audit_log.jsonl
 admin_password.txt
 _out
 data
+secret.key
