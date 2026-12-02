@@ -519,12 +519,52 @@ async def autopay_sweep(now: datetime | None = None) -> list:
     return out
 
 
+REMIND_DAYS = 3            # за сколько дней напоминать об окончании тарифа
+
+
+def reminder_sweep(now: datetime | None = None) -> list:
+    """Письмо за 3 дня до конца пробного/оплаченного периода (если нет
+    автопродления) — один раз на каждый срок. Без SMTP молча пропускается."""
+    now = now or datetime.now(timezone.utc)
+    sent = []
+    for u in auth_engine.list_users():
+        if u["role"] == "admin" or u["active_tariff"] == "free" or not u.get("paid_until"):
+            continue
+        try:
+            until = datetime.fromisoformat(u["paid_until"][:19]).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        left = until - now
+        if not timedelta(0) < left <= timedelta(days=REMIND_DAYS):
+            continue
+        row = auth_engine.user_row(u["email"]) or {}
+        if row.get("autopay_method"):
+            continue
+        key = f"remind:{u['email']}:{u['paid_until'][:10]}"
+        if auth_engine.get_setting(key):
+            continue
+        auth_engine.set_setting(key, now.isoformat(timespec="seconds"))
+        what = "Пробный период" if u.get("trial") else f"Тариф {u['active_tariff'].upper()}"
+        site = config.env("SITE_URL")
+        _mail(u["email"], f"{what} заканчивается {until:%d.%m}",
+              f"{what} в SEO-Автопилоте действует до {until:%d.%m.%Y}. После этого кабинет "
+              "перейдёт на бесплатный тариф: мониторинг останется только для одного сайта, "
+              "данные остальных сохранятся.\n\nПродлить можно в кабинете → «Тариф и оплата»"
+              + (f": {site}/dashboard" if site else "") + ".")
+        sent.append(u["email"])
+    return sent
+
+
 async def autopay_loop():
-    """Фоновая задача: раз в час проверяем, кому пора продлевать."""
+    """Фоновая задача: раз в час — автопродления и напоминания об окончании."""
     import asyncio
     while True:
         try:
             await autopay_sweep()
         except Exception:
             log.exception("Свип автоплатежей упал")
+        try:
+            reminder_sweep()
+        except Exception:
+            log.exception("Напоминания об окончании тарифа упали")
         await asyncio.sleep(3600)

@@ -114,6 +114,11 @@ _MIGRATIONS = (
     "ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE users ADD COLUMN trial_until TEXT NOT NULL DEFAULT ''",
     # 4.0: платежи — период и сумма
+    # 4.0: каналы уведомлений клиента (email и Telegram)
+    "ALTER TABLE users ADD COLUMN notify_email TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN notify_email_on INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN tg_chat TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN notify_tg_on INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE payments ADD COLUMN paid_at TEXT NOT NULL DEFAULT ''",
@@ -225,13 +230,35 @@ def create_user(email: str, pw: str, role: str = "client", tariff: str = "free")
     con.close()
 
 
+def register(email: str, pw: str, consent_ip: str = "", verified: bool = True,
+             trial_tariff: str = "", trial_days: int = 0) -> dict:
+    """Самостоятельная регистрация клиента: согласие на обработку ПДн
+    фиксируется (время + IP), опционально — пробный период платного тарифа."""
+    create_user(email, pw, "client", "free")
+    email = _norm(email)
+    now = datetime.now(timezone.utc)
+    fields = {"consent_at": now.isoformat(timespec="seconds"), "consent_ip": consent_ip[:64],
+              "verified": 1 if verified else 0}
+    if trial_tariff and trial_days > 0 and trial_tariff in tariffs.TARIFFS:
+        until = (now + timedelta(days=trial_days)).isoformat(timespec="seconds")
+        fields.update(tariff=trial_tariff, paid_until=until, trial_until=until)
+    update_user(email, **fields)
+    return user_row(email)
+
+
+def is_verified(email: str) -> bool:
+    u = user_row(email)
+    return bool(u and u.get("verified", 1))
+
+
 def remove_user(email: str) -> bool:
     email = _norm(email)
     if email == "admin@local":
         raise ValueError("Нельзя удалить встроенного администратора.")
     con = _conn()
     cur = con.execute("DELETE FROM users WHERE email=?", (email,))
-    con.execute("DELETE FROM sessions WHERE email=?", (email,))
+    for table in ("sessions", "tokens", "recovery"):
+        con.execute(f"DELETE FROM {table} WHERE email=?", (email,))
     con.commit()
     con.close()
     return cur.rowcount > 0
@@ -262,8 +289,8 @@ def validate_session(token: str) -> dict | None:
     if not row or row["expires"] < time.time():
         con.close()
         return None
-    user = con.execute("SELECT email, role, tariff, paid_until, created FROM users WHERE email=?",
-                       (row["email"],)).fetchone()
+    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until FROM users "
+                       "WHERE email=?", (row["email"],)).fetchone()
     con.close()
     return user_info(dict(user)) if user else None
 
@@ -317,12 +344,14 @@ def user_info(u: dict) -> dict:
     return {"email": u["email"], "role": u["role"], "tariff": u["tariff"],
             "active_tariff": t, "limit": tariffs.limit_for(t),
             "crawl_pages": tariffs.crawl_pages_for(t),
-            "paid_until": u.get("paid_until", ""), "created": u.get("created", "")}
+            "paid_until": u.get("paid_until", ""), "created": u.get("created", ""),
+            "trial": bool(u.get("trial_until")) and u.get("trial_until") == u.get("paid_until")
+            and t != "free"}
 
 
 def list_users() -> list:
     con = _conn()
-    rows = con.execute("SELECT email, role, tariff, paid_until, created FROM users "
+    rows = con.execute("SELECT email, role, tariff, paid_until, created, trial_until FROM users "
                        "ORDER BY created DESC").fetchall()
     con.close()
     return [user_info(dict(r)) for r in rows]
@@ -418,7 +447,8 @@ def update_user(email: str, **fields) -> None:
     """Обновить служебные поля пользователя (белый список колонок)."""
     allowed = {"autopay_method", "autopay_title", "autopay_months", "autopay_fails",
                "autopay_last", "consent_at", "consent_ip", "verified", "trial_until",
-               "tariff", "paid_until"}
+               "tariff", "paid_until", "notify_email", "notify_email_on", "tg_chat",
+               "notify_tg_on"}
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"Нельзя менять поля: {', '.join(sorted(bad))}")

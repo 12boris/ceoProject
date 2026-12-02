@@ -113,12 +113,15 @@ from pathlib import Path
 from fastapi import (FastAPI, File, Form, HTTPException, Query, Request,
                      UploadFile, WebSocket)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response)
 from pydantic import BaseModel, Field
 
 import httpx
+
+import logging
 
 import config
 import netguard
@@ -150,7 +153,8 @@ audit_engine.DFS_API_KEY = os.getenv("DFS_API_KEY", "").strip()
 ai_engine.GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 ai_engine.OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 
-APP_VERSION = "3.6"                     # и в /api/health, и в шапке UI (этап Q)
+log = logging.getLogger("seoap")
+APP_VERSION = "4.0"                     # и в /api/health, и в шапке UI (этап Q)
 app = FastAPI(title="SEO-Автопилот API", version=APP_VERSION)
 
 
@@ -413,10 +417,19 @@ if _origins:
     )
 
 
+app.add_middleware(GZipMiddleware, minimum_size=1024)      # HTML/JS/JSON сжимаются в 4–6 раз
+
+
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
-    """Базовые защитные заголовки — даже если перед приложением нет Caddy."""
+    """Базовые защитные заголовки — даже если перед приложением нет Caddy.
+    Статика с хэшем в имени (vendor/, fonts/) кэшируется браузером на год."""
     resp = await call_next(request)
+    p = request.url.path
+    if p.startswith(("/static/vendor/", "/static/fonts/")):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif p.startswith("/static/"):
+        resp.headers.setdefault("Cache-Control", "public, max-age=3600")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
@@ -737,9 +750,12 @@ def api_brand_get(request: Request):
 
 @app.post("/api/notify/test")
 async def api_notify_test(request: Request):
-    """Тестовый пуш (этап K): Telegram и/или email по реальным ключам.
-    Каналы агентства — общие, поэтому тест отправляет только администратор."""
-    user = require_admin(require_user(request))
+    """Тестовый пуш: админ проверяет каналы агентства (keys.env), клиент — свои
+    каналы из карточки «Уведомления»."""
+    user = require_user(request)
+    if user["role"] != "admin":
+        _rate_guard(f"notify-test:{user['email']}", 5, 3600, "Не больше 5 тестов в час.")
+        return JSONResponse({"ok": True, "results": await tg_engine.test_client(user["email"])})
     if not tg_engine.tg_configured() and not tg_engine.email_configured():
         raise HTTPException(status_code=400,
                             detail="Пуши не настроены: добавьте TELEGRAM_BOT_TOKEN/"
@@ -786,6 +802,7 @@ async def start_scheduler():
     asyncio.create_task(monitor_engine.scheduler_loop())
     asyncio.create_task(webhook_engine.retry_loop())
     asyncio.create_task(billing_engine.autopay_loop())
+    asyncio.create_task(tg_engine.link_loop())
 
 
 @app.get("/api/audit")
@@ -1142,6 +1159,11 @@ def api_auth_login(request: Request, body: LoginIn):
         ratelimit.add(b_ip)
         raise HTTPException(status_code=401, detail="Неверный email или пароль.")
     ratelimit.clear(b_email)
+    if not auth_engine.is_verified(email):
+        raise HTTPException(status_code=403,
+                            detail="Email ещё не подтверждён — откройте ссылку из письма "
+                                   "(или запросите письмо заново).",
+                            headers={"X-Need-Verify": "1"})
     # 2FA (этап H): сессия выдаётся только после кода из приложения
     if auth_engine.twofa_enabled(email):
         return JSONResponse({"need_2fa": True, "tmp": auth_engine.token_new("2fa", email, 5)})
@@ -1928,3 +1950,223 @@ def api_account_delete(request: Request, body: DeleteAccountIn):
     resp = JSONResponse({"ok": True, "message": "Кабинет и данные сайтов удалены."})
     resp.delete_cookie("sid")
     return resp
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.0: РОСТ — регистрация с пробным периодом, бесплатный экспресс-аудит,
+# витрина тарифов, уведомления каждому клиенту
+# ══════════════════════════════════════════════════════════════════════════════
+def _smtp_ready() -> bool:
+    return bool(config.env("SMTP_HOST"))
+
+
+def registration_open() -> bool:
+    return config.env_bool("REGISTRATION_OPEN", True)
+
+
+def trial_conf() -> tuple[str, int]:
+    t = config.env("TRIAL_TARIFF", "pro")
+    return (t if t in tariffs.TARIFFS and t != "free" else ""), config.env_int("TRIAL_DAYS", 14)
+
+
+class RegisterIn(BaseModel):
+    email: str = Field(..., max_length=120)
+    password: str = Field(..., max_length=120)
+    consent: bool = False
+
+
+def _send_verify(request: Request, email: str) -> None:
+    token = auth_engine.token_new("verify", email, ttl_min=60 * 48)
+    link = f"{str(request.base_url).rstrip('/')}/dashboard?verify={token}"
+    monitor_engine.send_email(
+        email, "Подтвердите email — SEO-Автопилот",
+        "Здравствуйте!\n\nВы зарегистрировались в «SEO-Автопилот». Подтвердите адрес, "
+        f"открыв ссылку (действует 48 часов):\n{link}\n\n"
+        "Если вы не регистрировались — просто удалите письмо.")
+
+
+@app.get("/api/auth/register")
+def api_register_info():
+    """Публично: открыта ли регистрация и какой пробный период."""
+    t, d = trial_conf()
+    return {"open": registration_open(), "trial_tariff": t, "trial_days": d if t else 0,
+            "verify_email": _smtp_ready(), "legal": legal_engine.info()}
+
+
+@app.post("/api/auth/register")
+def api_register(request: Request, body: RegisterIn):
+    """Регистрация клиента: согласие с офертой и политикой ПДн обязательно.
+    С SMTP — подтверждение email ссылкой, без SMTP — вход сразу."""
+    if not registration_open():
+        raise HTTPException(status_code=403, detail="Регистрация закрыта — обратитесь к администратору.")
+    if not body.consent:
+        raise HTTPException(status_code=400,
+                            detail="Нужно согласие с офертой и политикой обработки персональных данных.")
+    ip = client_ip(request)
+    _rate_guard(f"register-ip:{ip}", 5, 3600, "Слишком много регистраций с вашего адреса — попробуйте через час.")
+    t, d = trial_conf()
+    verify = _smtp_ready()
+    try:
+        auth_engine.register(body.email, body.password, ip, verified=not verify,
+                             trial_tariff=t, trial_days=d)
+    except ValueError as e:
+        msg = str(e)
+        if "уже зарегистрирован" in msg:
+            msg = "Этот email уже зарегистрирован — войдите или восстановите пароль."
+        raise HTTPException(status_code=400, detail=msg)
+    email = auth_engine._norm(body.email)
+    _notify_admin_mail("Новая регистрация", f"Зарегистрировался {email} (IP {ip}).")
+    if verify:
+        try:
+            _send_verify(request, email)
+        except Exception as e:
+            log.warning("Письмо подтверждения %s не ушло: %r", email, e)
+            auth_engine.update_user(email, verified=1)      # не запираем человека снаружи
+            return _session_response(request, email, {"registered": True, "trial_days": d if t else 0})
+        return JSONResponse({"ok": True, "registered": True, "need_verify": True,
+                             "message": f"Мы отправили письмо на {email} — откройте ссылку, "
+                                        "чтобы подтвердить адрес и войти."})
+    return _session_response(request, email, {"registered": True, "trial_days": d if t else 0})
+
+
+class TokenIn(BaseModel):
+    token: str = Field(..., max_length=80)
+
+
+@app.post("/api/auth/verify")
+def api_verify(request: Request, body: TokenIn):
+    email = auth_engine.token_take("verify", body.token.strip())
+    if not email:
+        raise HTTPException(status_code=400, detail="Ссылка устарела — запросите письмо заново.")
+    auth_engine.update_user(email, verified=1)
+    return _session_response(request, email, {"verified": True})
+
+
+@app.post("/api/auth/verify/resend")
+def api_verify_resend(request: Request, body: EmailIn):
+    email = auth_engine._norm(body.email)
+    _rate_guard(f"verify-resend-ip:{client_ip(request)}", 5, 3600, "Слишком часто — попробуйте через час.")
+    if _smtp_ready() and auth_engine.user_exists(email) and not auth_engine.is_verified(email) \
+            and ratelimit.allow(f"verify-resend:{email}", 3, 3600):
+        try:
+            _send_verify(request, email)
+        except Exception as e:
+            log.warning("Письмо подтверждения %s не ушло: %r", email, e)
+    return {"ok": True, "message": "Если адрес ожидает подтверждения, мы отправили письмо ещё раз."}
+
+
+# ── бесплатный экспресс-аудит без входа (лид-магнит) ─────────────────────────
+PUBLIC_AUDIT_PER_IP = 3            # проверок в сутки с одного IP
+PUBLIC_AUDIT_PER_DAY = 300         # всего бесплатных проверок в сутки (защита бюджета)
+_PUBLIC_CACHE: dict = {}           # host → (ts, ответ) на час
+
+
+def _public_view(rep: dict) -> dict:
+    """Урезанный отчёт: балл, главные проблемы и факты — полный план в кабинете."""
+    fixes = rep.get("fixes") or []
+    op = rep.get("onpage") or {}
+    tgt = rep.get("target") or {}
+    return {"url": tgt.get("final_url") or tgt.get("url"), "score": rep.get("score"),
+            "https": tgt.get("https"), "http_status": tgt.get("http_status"),
+            "title": op.get("title", ""), "title_len": op.get("title_len", 0),
+            "description_len": op.get("description_len", 0), "h1_count": op.get("h1_count"),
+            "dead_links": len(rep.get("dead_links") or []),
+            "issues_total": len(fixes),
+            "top": [{k: f.get(k) for k in ("priority", "category", "what", "evidence")}
+                    for f in fixes[:5]],
+            "hidden": max(0, len(fixes) - 5)}
+
+
+@app.get("/api/public/audit")
+async def api_public_audit(request: Request, url: str = Query(..., max_length=200)):
+    """Экспресс-аудит для гостей: 3 проверки в сутки с IP, кэш на час по домену,
+    без AI и конкурентов. Полный отчёт, PDF и мониторинг — после регистрации."""
+    u = url.strip()
+    u = u if u.startswith(("http://", "https://")) else "https://" + u
+    host = (httpx.URL(u).host or "").lower()
+    now = time.time()
+    hit = _PUBLIC_CACHE.get(host)
+    if hit and now - hit[0] < 3600:
+        return JSONResponse(hit[1] | {"cached": True})
+    ip = client_ip(request)
+    if ratelimit.hits(f"public-audit:{ip}", 86400) >= PUBLIC_AUDIT_PER_IP:
+        raise HTTPException(status_code=429,
+                            detail="Бесплатный лимит — 3 проверки в сутки. Зарегистрируйтесь: "
+                                   "пробный период без ограничений на проверки.")
+    if not ratelimit.allow("public-audit-total", PUBLIC_AUDIT_PER_DAY, 86400):
+        raise HTTPException(status_code=429, detail="Сегодня бесплатные проверки закончились — "
+                                                    "зарегистрируйтесь, чтобы проверить сайт.")
+    ratelimit.add(f"public-audit:{ip}")
+    async with _SEM:
+        try:
+            rep = await audit_engine.audit_site(u, [])
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Сайт недоступен: {type(e).__name__}")
+    audit_engine.log_entry("экспресс", u, rep.get("score"), "гость")
+    out = _public_view(rep)
+    if len(_PUBLIC_CACHE) > 500:
+        _PUBLIC_CACHE.clear()
+    _PUBLIC_CACHE[host] = (now, out)
+    return JSONResponse(out)
+
+
+@app.get("/api/public/prices")
+def api_public_prices():
+    t, d = trial_conf()
+    return {"prices": tariffs.public_prices(), "free": tariffs.TARIFFS["free"],
+            "discounts": tariffs.PERIOD_DISCOUNTS, "trial_tariff": t, "trial_days": d if t else 0,
+            "invoices": invoice_engine.configured()}
+
+
+@app.get("/check", include_in_schema=False)
+def check_page():
+    return FileResponse(config.APP_DIR / "static" / "check.html", media_type="text/html")
+
+
+@app.get("/pricing", include_in_schema=False)
+def pricing_page():
+    return FileResponse(config.APP_DIR / "static" / "pricing.html", media_type="text/html")
+
+
+class NotifySettingsIn(BaseModel):
+    email: str = Field("", max_length=120)
+    email_on: bool = True
+    telegram_on: bool = True
+
+
+@app.get("/api/notify/settings")
+def api_notify_settings(request: Request):
+    user = require_user(request)
+    return tg_engine.client_settings(user["email"])
+
+
+@app.post("/api/notify/settings")
+def api_notify_settings_save(request: Request, body: NotifySettingsIn):
+    """Каналы клиента: email для алертов (по умолчанию — email кабинета) и
+    вкл/выкл Telegram. Telegram привязывается через /api/notify/telegram/link."""
+    user = require_user(request)
+    em = body.email.strip().lower()
+    if em and not auth_engine.EMAIL_RE.match(em):
+        raise HTTPException(status_code=400, detail="Некорректный email.")
+    auth_engine.update_user(user["email"], notify_email=em, notify_email_on=int(body.email_on),
+                            notify_tg_on=int(body.telegram_on))
+    return tg_engine.client_settings(user["email"])
+
+
+@app.post("/api/notify/telegram/link")
+async def api_notify_tg_link(request: Request):
+    """Ссылка на бота с одноразовым кодом: клиент жмёт «Start» — чат привязан."""
+    user = require_user(request)
+    try:
+        return await tg_engine.link_start(user["email"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/notify/telegram/unlink")
+def api_notify_tg_unlink(request: Request):
+    user = require_user(request)
+    auth_engine.update_user(user["email"], tg_chat="")
+    return tg_engine.client_settings(user["email"])

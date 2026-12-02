@@ -193,9 +193,23 @@ def test_ws_feed_scoped_to_owner():
     assert len(got["a"]) == 1 and len(got["adm"]) == 1 and got["b"] == []
 
 
-def test_notify_test_admin_only(app):
+def test_client_notify_test_uses_only_own_channels(app, monkeypatch):
+    """Клиентский тест не трогает канал агентства (TELEGRAM_CHAT_ID/SMTP_TO)."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "agency-chat")
+    import tg_engine
+    sent = []
+
+    async def fake_send(text, chat=None):
+        sent.append(chat)
+        return "ok"
+    monkeypatch.setattr(tg_engine, "send_telegram", fake_send)
     c = make_client_user(app)
-    assert c.post("/api/notify/test").status_code == 403
+    r = c.post("/api/notify/test")
+    assert r.status_code == 200 and sent == []
+    auth_engine.update_user("client@example.com", tg_chat="client-chat")
+    c.post("/api/notify/test")
+    assert sent == ["client-chat"]
 
 
 # ── оплата: одна активация на платёж, чужие платежи не видны ────────────────

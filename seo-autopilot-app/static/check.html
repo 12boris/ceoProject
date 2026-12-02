@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Бесплатная проверка сайта — SEO-Автопилот</title>
+<meta name="description" content="Бесплатный экспресс-аудит сайта за минуту: SEO-балл, главные ошибки, битые ссылки, title и description. Без регистрации.">
+<link rel="canonical" href="/check">
+<link rel="stylesheet" href="/static/page.css">
+<script>try{var t=localStorage.getItem("v2theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="/"><i></i>SEO·АВТОПИЛОТ</a>
+  <nav><a href="/pricing">Тарифы</a><a href="/dashboard">Войти</a></nav>
+</header>
+<main>
+  <h1>Проверьте сайт бесплатно</h1>
+  <p class="lead">SEO-балл и главные ошибки за минуту — по живому ответу вашего сервера. Без регистрации, 3 проверки в сутки.</p>
+  <form class="check" id="f">
+    <input id="u" name="url" placeholder="site.ru" autocomplete="url" required aria-label="Адрес сайта">
+    <button class="btn" id="go" type="submit">Проверить →</button>
+  </form>
+  <div class="msg" id="msg"></div>
+  <section class="card" id="out" hidden>
+    <div class="res">
+      <div><div class="score" id="score">—</div><div class="msg">SEO-балл из 100</div></div>
+      <div>
+        <div class="facts" id="facts"></div>
+        <div id="fixes"></div>
+        <div class="blur" id="more">
+          <p id="moreText"></p>
+          <a class="btn" id="reg" href="/dashboard?signup=1">Получить полный отчёт бесплатно →</a>
+          <p class="msg">Пробный период — полный план правок, PDF для клиента, мониторинг 24/7 и обход сайта.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function run(url){
+  $('#go').disabled = true; $('#out').hidden = true;
+  $('#msg').className = 'msg'; $('#msg').textContent = 'Проверяем ' + url + ' — обычно 20–40 секунд…';
+  try {
+    const r = await fetch('/api/public/audit?url=' + encodeURIComponent(url));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    $('#msg').textContent = '';
+    const s = d.score ?? 0;
+    $('#score').textContent = s;
+    $('#score').className = 'score ' + (s >= 80 ? 'ok' : s >= 55 ? 'warn' : 'bad');
+    $('#facts').innerHTML = [
+      d.https ? 'HTTPS ✓' : 'нет HTTPS', 'ответ ' + esc(d.http_status),
+      'title: ' + esc(d.title_len) + ' симв.', 'description: ' + esc(d.description_len) + ' симв.',
+      'H1: ' + esc(d.h1_count), 'битых ссылок: ' + esc(d.dead_links)
+    ].map(t => '<span class="chip">' + t + '</span>').join('');
+    $('#fixes').innerHTML = (d.top || []).map(f =>
+      '<div class="fix"><b>P' + esc(f.priority) + '</b>' + esc(f.what) +
+      (f.evidence ? '<div class="ev">' + esc(f.evidence) + '</div>' : '') + '</div>').join('') ||
+      '<div class="fix">Критичных ошибок не нашли — отличная база.</div>';
+    $('#moreText').textContent = d.hidden ? 'Ещё ' + d.hidden + ' рекомендаций, AI-варианты title и description, скорость (Core Web Vitals) и конкуренты — в полном отчёте.'
+      : 'Полный отчёт: AI-варианты title и description, скорость (Core Web Vitals), конкуренты и PDF.';
+    $('#reg').href = '/dashboard?signup=1&site=' + encodeURIComponent(url);
+    $('#out').hidden = false;
+  } catch (e) {
+    $('#msg').className = 'msg err'; $('#msg').textContent = e.message;
+  } finally { $('#go').disabled = false; }
+}
+$('#f').addEventListener('submit', e => { e.preventDefault(); run($('#u').value.trim()); });
+const q = new URLSearchParams(location.search).get('url');
+if (q) { $('#u').value = q; run(q); }
+</script>
+<script src="/static/site.js" defer></script>
+</body>
+</html>
