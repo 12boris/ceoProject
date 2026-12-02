@@ -113,6 +113,7 @@ from pathlib import Path
 from fastapi import (FastAPI, File, Form, HTTPException, Query, Request,
                      UploadFile, WebSocket)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response)
 from pydantic import BaseModel, Field
@@ -122,6 +123,8 @@ import httpx
 import config
 import netguard
 import ratelimit
+import invoice_engine
+import legal_engine
 import audit_engine
 import ai_engine
 import auth_engine
@@ -782,6 +785,7 @@ async def start_scheduler():
     auth_engine.bootstrap_admin()
     asyncio.create_task(monitor_engine.scheduler_loop())
     asyncio.create_task(webhook_engine.retry_loop())
+    asyncio.create_task(billing_engine.autopay_loop())
 
 
 @app.get("/api/audit")
@@ -1060,6 +1064,8 @@ class AssignIn(BaseModel):
 
 class CheckoutIn(BaseModel):
     tariff: str = Field(..., max_length=12)
+    months: int = Field(1, ge=1, le=12)
+    autopay: bool = False
 
 
 class EmailIn(BaseModel):
@@ -1307,7 +1313,7 @@ def api_auth_forgot(request: Request, body: EmailIn):
                 "message": "Если такой email зарегистрирован, письмо со ссылкой отправлено."}
     token = auth_engine.token_new("reset", email, ttl_min=60)
     base = str(request.base_url).rstrip("/")
-    link = f"{base}/?reset={token}"
+    link = f"{base}/dashboard?reset={token}"
     try:
         monitor_engine.send_email(
             email, "Смена пароля — SEO-Автопилот",
@@ -1424,7 +1430,11 @@ def api_billing_status(request: Request):
             "owned": monitor_engine.owned_count(user["email"]),
             "providers": billing_engine.configured(),
             "subscription_mode": billing_engine.subscription_mode(),
-            "tariffs": tariffs.TARIFFS}
+            "tariffs": tariffs.TARIFFS,
+            "prices": tariffs.public_prices(),
+            "autopay": billing_engine.autopay_state(user["email"]),
+            "invoices": invoice_engine.configured(),
+            "legal": legal_engine.info()}
 
 
 @app.post("/api/billing/checkout")
@@ -1434,7 +1444,8 @@ async def api_billing_checkout(request: Request, body: CheckoutIn):
         raise HTTPException(status_code=400, detail="Админу оплачивать не нужно.")
     try:
         base = str(request.base_url).rstrip("/")
-        return await billing_engine.checkout(body.tariff, user["email"], base)
+        return await billing_engine.checkout(body.tariff, user["email"], base,
+                                             months=body.months, autopay=body.autopay)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -1721,3 +1732,199 @@ def api_ics_hosts(request: Request):
     """V3.4 · домены, по которым ведётся ИКС-мониторинг в кабинете."""
     user = require_user(request)
     return JSONResponse({"hosts": pos_engine.ics_hosts(user["email"])})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.0: ДЕНЬГИ И ЗАКОН — история платежей, автопродление, счета юрлицам,
+# юридические страницы, выгрузка и удаление своих данных (152-ФЗ)
+# ══════════════════════════════════════════════════════════════════════════════
+app.mount("/static", StaticFiles(directory=str(config.APP_DIR / "static")), name="static")
+
+
+@app.get("/legal/{doc}", response_class=HTMLResponse, include_in_schema=False)
+def legal_page(doc: str):
+    try:
+        return HTMLResponse(legal_engine.render(doc))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Такого документа нет.")
+
+
+@app.get("/api/legal")
+def api_legal():
+    """Публично: версии документов и ссылки (для подвала и формы регистрации)."""
+    return legal_engine.info()
+
+
+_PAY_FIELDS = ("ref", "provider", "tariff", "kind", "status", "created", "months",
+               "amount", "paid_at", "email")
+
+
+@app.get("/api/billing/history")
+def api_billing_history(request: Request):
+    """История платежей: клиент — свои, админ — все."""
+    user = require_user(request)
+    rows = auth_engine.payments_list(None if user["role"] == "admin" else user["email"])
+    return {"payments": [{k: r.get(k) for k in _PAY_FIELDS} for r in rows],
+            "invoices": invoice_engine.list_for(None if user["role"] == "admin" else user["email"])}
+
+
+class AutopayIn(BaseModel):
+    on: bool
+
+
+@app.post("/api/billing/autopay")
+def api_billing_autopay(request: Request, body: AutopayIn):
+    """Отключить автопродление (включается галочкой при оплате картой)."""
+    user = require_user(request)
+    if body.on:
+        raise HTTPException(status_code=400,
+                            detail="Автопродление включается при оплате: отметьте «продлевать "
+                                   "автоматически» и оплатите тариф.")
+    billing_engine.autopay_disable(user["email"])
+    return {"ok": True, "autopay": billing_engine.autopay_state(user["email"])}
+
+
+class InvoiceIn(BaseModel):
+    tariff: str = Field(..., max_length=12)
+    months: int = Field(1, ge=1, le=12)
+    company: str = Field(..., max_length=200)
+    inn: str = Field(..., max_length=14)
+    kpp: str = Field("", max_length=12)
+    address: str = Field("", max_length=300)
+
+
+class InvoiceId(BaseModel):
+    id: int
+
+
+def _invoice_for(user: dict, iid: int) -> dict:
+    inv = invoice_engine.get(iid)
+    if not inv or (user["role"] != "admin" and inv["email"] != user["email"]):
+        raise HTTPException(status_code=404, detail="Такого счёта нет.")
+    return inv
+
+
+@app.post("/api/billing/invoice")
+def api_invoice_create(request: Request, body: InvoiceIn):
+    """Счёт на оплату для юрлица/ИП: тариф активирует админ после поступления денег."""
+    user = require_user(request)
+    if user["role"] == "admin":
+        raise HTTPException(status_code=400, detail="Админу оплачивать не нужно.")
+    _rate_guard(f"invoice:{user['email']}", 10, 86400, "Не больше 10 счетов в сутки.")
+    try:
+        inv = invoice_engine.create(user["email"], body.tariff, body.months, body.company,
+                                    body.inn, body.kpp, body.address)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _notify_admin_mail(f"Новый счёт № {inv['number']}",
+                       f"{inv['company']} (ИНН {inv['inn']}, {inv['email']}) запросил счёт "
+                       f"№ {inv['number']} на {inv['amount']} ₽: тариф {inv['tariff']}, "
+                       f"{inv['months']} мес. После поступления денег отметьте его оплаченным "
+                       "в кабинете («Клиенты» → «Счета»).")
+    return {"ok": True, "invoice": inv, "pdf": f"/api/billing/invoice/{inv['id']}.pdf"}
+
+
+@app.get("/api/billing/invoices")
+def api_invoice_list(request: Request):
+    user = require_user(request)
+    return {"invoices": invoice_engine.list_for(None if user["role"] == "admin" else user["email"]),
+            "enabled": invoice_engine.configured()}
+
+
+@app.get("/api/billing/invoice/{iid}.pdf")
+def api_invoice_pdf(request: Request, iid: int):
+    inv = _invoice_for(require_user(request), iid)
+    try:
+        data = invoice_engine.build_pdf(inv, "invoice")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="invoice-{inv["number"]}.pdf"'})
+
+
+@app.get("/api/billing/invoice/{iid}/act.pdf")
+def api_invoice_act(request: Request, iid: int):
+    inv = _invoice_for(require_user(request), iid)
+    try:
+        data = invoice_engine.build_pdf(inv, "act")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="act-{inv["number"]}.pdf"'})
+
+
+@app.post("/api/billing/invoice/mark_paid")
+def api_invoice_paid(request: Request, body: InvoiceId):
+    """Админ: деньги по счёту пришли → тариф клиента на оплаченный период."""
+    require_admin(require_user(request))
+    try:
+        inv = invoice_engine.mark_paid(body.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    billing_engine._mail(inv["email"], f"Счёт № {inv['number']} оплачен",
+                         f"Оплата получена, тариф {inv['tariff'].upper()} активен до "
+                         f"{inv['until'][:10]}. Акт доступен в кабинете («Тариф и оплата»).")
+    return {"ok": True, "invoice": inv}
+
+
+@app.post("/api/billing/invoice/cancel")
+def api_invoice_cancel(request: Request, body: InvoiceId):
+    require_admin(require_user(request))
+    try:
+        return {"ok": True, "invoice": invoice_engine.cancel(body.id)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _notify_admin_mail(subject: str, text: str) -> None:
+    to = config.env("ADMIN_NOTIFY_EMAIL") or config.env("SMTP_TO")
+    if to:
+        billing_engine._mail(to, subject, text)
+
+
+# ── 152-ФЗ: пользователь может выгрузить и удалить свои данные ──────────────
+@app.get("/api/account/export")
+def api_account_export(request: Request):
+    """Все данные пользователя одним JSON-файлом."""
+    user = require_user(request)
+    email = user["email"]
+    row = auth_engine.user_row(email) or {}
+    row.pop("autopay_method", None)                  # служебный id ЮKassa — не нужен
+    sites = [s for s in monitor_engine._load()["sites"] if s.get("owner") == email]
+    for s in sites:
+        s.pop("last_report", None)
+        s.pop("last_crawl_report", None)
+    pos = pos_engine.load()["users"].get(email, {})
+    pos.pop("apikey", None)
+    data = {"exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "account": row, "payments": auth_engine.payments_list(email),
+            "invoices": invoice_engine.list_for(email), "monitor_sites": sites,
+            "positions": pos}
+    import json as _json
+    return Response(_json.dumps(data, ensure_ascii=False, indent=1),
+                    media_type="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="my-data.json"'})
+
+
+class DeleteAccountIn(BaseModel):
+    password: str = Field(..., max_length=120)
+
+
+@app.post("/api/account/delete")
+def api_account_delete(request: Request, body: DeleteAccountIn):
+    """Клиент удаляет свой кабинет: сайты мониторинга, позиции, сессии.
+    Платежи и счета остаются (бухгалтерский учёт, 5 лет), без пароля."""
+    user = require_user(request)
+    if user["role"] == "admin":
+        raise HTTPException(status_code=400, detail="Встроенного администратора удалить нельзя.")
+    if not auth_engine.check_credentials(user["email"], body.password):
+        raise HTTPException(status_code=401, detail="Пароль не подошёл.")
+    email = user["email"]
+    for s in [s for s in monitor_engine._load()["sites"] if s.get("owner") == email]:
+        monitor_engine.remove_site(s["id"])
+    pos_engine.forget(email)
+    billing_engine.autopay_disable(email)
+    auth_engine.remove_user(email)
+    resp = JSONResponse({"ok": True, "message": "Кабинет и данные сайтов удалены."})
+    resp.delete_cookie("sid")
+    return resp

@@ -1278,6 +1278,17 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
         </div>
         <div class="ai-note" id="twMsg"></div>
       </details>
+      <details id="myDataBox" style="margin-top:10px">
+        <summary class="ai-copy" style="cursor:pointer">мои данные</summary>
+        <div class="note" style="margin-top:8px">Выгрузка всего, что сервис хранит о вас (152-ФЗ), и удаление кабинета. Платёжные документы хранятся 5 лет по закону о бухучёте. <a href="/legal/privacy" target="_blank">Политика ПДн</a>.</div>
+        <div class="ai-row" style="margin-top:8px"><a class="ai-copy" href="/api/account/export" download>скачать мои данные (JSON)</a></div>
+        <form id="delForm" class="zip-form" style="margin-top:8px">
+          <input type="password" id="delPw" class="zip-domain" placeholder="пароль для подтверждения" autocomplete="current-password" required>
+          <button class="ai-copy" type="submit">удалить кабинет</button>
+          <div class="btn-cap" style="width:100%"><b>▶</b> удалятся сайты мониторинга, позиции и доступ. Отменить нельзя.</div>
+        </form>
+        <div class="ai-note" id="delMsg"></div>
+      </details>
     </div>
       <div class="card" id="clientsCard" style="display:none">
       <div class="card-head"><h2>Клиенты · кабинеты</h2><span class="tag">только админ</span></div>
@@ -1304,10 +1315,36 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
       <div class="ai-row">
         <span class="chip ok" id="billTariff">FREE</span>
         <span class="chip" id="billUse"></span>
+        <span class="chip" id="billAutopay" style="display:none"></span>
       </div>
-      <div class="note" style="margin-top:10px">Оплата — разовый платёж за 30 дней тарифа. Для российского рынка (этап P) приоритет — ЮKassa: карты РФ (Mir), СБП, ЮMoney; Stripe подключается только если ключей ЮKassa нет. По истечении срока лимиты автоматически возвращаются к Free, данные сайтов не удаляются.</div>
+      <div class="ai-row" style="margin-top:10px;align-items:center">
+        <label class="chk">период:
+          <select id="billMonths" class="zip-domain" style="width:auto;padding:6px 8px">
+            <option value="1">1 месяц</option><option value="3">3 месяца (−5%)</option>
+            <option value="6">6 месяцев (−10%)</option><option value="12">12 месяцев (−20%)</option>
+          </select></label>
+        <label class="chk" id="billAutoWrap" style="display:none"><input type="checkbox" id="billAuto" checked> продлевать автоматически</label>
+      </div>
       <div class="ai-row" style="margin-top:10px" id="billBtns"></div>
-      <div class="btn-cap"><b>▶</b> кнопка тарифа: «Free» переключится сразу и бесплатно; «Pro»/«Agency» откроют оплату — приоритет у ЮKassa (карты РФ, СБП, Mir), Stripe — запасной; без ключей оплата честно отключена.</div>
+      <div class="btn-cap"><b>▶</b> «Free» включается сразу и бесплатно; Pro/Agency — оплата картой РФ, СБП или ЮMoney через ЮKassa (чек придёт на email). Автопродление можно отключить в любой момент — оплаченный период сохранится.</div>
+      <div class="ai-row" style="margin-top:6px"><button class="ai-copy" id="billAutoOff" type="button" style="display:none">отключить автопродление</button></div>
+      <details id="invBox" style="margin-top:10px;display:none">
+        <summary class="ai-copy" style="cursor:pointer">оплата по счёту (юрлица и ИП)</summary>
+        <form id="invForm" class="zip-form" style="margin-top:8px">
+          <select id="invTariff" class="zip-domain"><option value="pro">Pro</option><option value="agency">Agency</option></select>
+          <input type="text" id="invCompany" class="zip-domain" placeholder="организация или ИП (как в выписке ЕГРЮЛ)" required>
+          <input type="text" id="invInn" class="zip-domain" inputmode="numeric" placeholder="ИНН (10 или 12 цифр)" required>
+          <input type="text" id="invKpp" class="zip-domain" inputmode="numeric" placeholder="КПП (у ИП — пусто)">
+          <input type="text" id="invAddr" class="zip-domain" placeholder="юридический адрес (необязательно)">
+          <button class="ai-copy" type="submit">выставить счёт (PDF)</button>
+          <div class="btn-cap" style="width:100%"><b>▶</b> период — из списка выше. Тариф включится после поступления денег; акт появится в истории.</div>
+        </form>
+      </details>
+      <details id="histBox" style="margin-top:10px">
+        <summary class="ai-copy" style="cursor:pointer">история платежей и документы</summary>
+        <div class="tbl-wrap" id="histList" style="margin-top:8px"></div>
+      </details>
+      <div class="note" style="margin-top:8px">Оплачивая тариф, вы принимаете условия <a href="/legal/offer" target="_blank">оферты</a>.</div>
       <div class="ai-note" id="billMsg"></div>
     </div>
     </div>
@@ -57593,25 +57630,66 @@ document.addEventListener('click', async e => {
 });
 
 /* тариф и оплата (видит только клиент) */
+let BILL = null;
+function billPrice(id){
+  const m = $('#billMonths').value;
+  const p = BILL && BILL.prices[id] && BILL.prices[id].periods[m];
+  return p ? p.rub.toLocaleString('ru-RU') + ' ₽' + (m === '1' ? ' / мес' : ` за ${m} мес.`) : '';
+}
+function renderBillBtns(){
+  if (!BILL) return;
+  const pay = BILL.providers.stripe || BILL.providers.yookassa;
+  $('#billBtns').innerHTML =
+    '<button class="ai-copy" data-free="1">Free — 1 сайт (сразу)</button> ' +
+    (pay ? [['pro', 'Pro — 5 сайтов'], ['agency', 'Agency — 20 сайтов']]
+        .map(([id, name]) => `<button class="ai-copy" data-buy="${id}">${name} — ${billPrice(id)}</button>`).join(' ')
+      : '<span class="muted-cell" style="white-space:normal">Оплата картой пока не подключена' +
+        (BILL.invoices ? ' — оплатите по счёту ниже.' : ' — напишите администратору.') + '</span>');
+}
 async function loadBilling(){
   try {
     const r = await fetch(`${api}/api/billing/status`);
     if (!r.ok) return;
-    const d = await r.json();
+    const d = BILL = await r.json();
     $('#billTariff').textContent = d.user.active_tariff.toUpperCase() +
-      (d.user.paid_until ? ' · до ' + d.user.paid_until.slice(0, 10) : '');
+      (d.user.paid_until && d.user.active_tariff !== 'free' ? ' · до ' + d.user.paid_until.slice(0, 10) : '');
     $('#billUse').textContent = `сайтов: ${d.owned} из ${d.user.limit}`;
-    $('#billProv').textContent = d.providers.yookassa ? 'оплата: ЮKassa — карты РФ, СБП, Mir'
-      : d.providers.stripe ? 'оплата: Stripe (запасной)' : 'оплата не настроена — ключи в keys.env';
-    $('#billBtns').innerHTML =
-      '<button class="ai-copy" data-free="1" title="Смена тарифа клиентом (этап K)">Free — 1 сайт (сразу)</button> ' +
-      (d.providers.stripe || d.providers.yookassa
-        ? [['pro', 'Pro — 5 сайтов'], ['agency', 'Agency — 20 сайтов']]
-            .map(([id, name]) => `<button class="ai-copy" data-buy="${id}">${name} — ${d.tariffs[id].rub} ₽ / 30 дней</button>`).join(' ')
-        : '<span class="muted-cell" style="white-space:normal">Pro/Agency — через оплату: ключи в keys.env, без них честно отключено.</span>');
+    $('#billProv').textContent = d.providers.yookassa ? 'ЮKassa — карты РФ, СБП, ЮMoney'
+      : d.providers.stripe ? 'оплата: Stripe' : (d.invoices ? 'оплата по счёту' : 'оплата не настроена');
+    const ap = d.autopay || {};
+    $('#billAutoWrap').style.display = ap.available && d.providers.yookassa ? '' : 'none';
+    $('#billAutopay').style.display = ap.on ? '' : 'none';
+    $('#billAutopay').textContent = ap.on ? `автопродление: ${ap.method}` : '';
+    $('#billAutoOff').style.display = ap.on ? '' : 'none';
+    $('#invBox').style.display = d.invoices ? '' : 'none';
+    renderBillBtns();
+    loadBillHistory();
   } catch (_) {}
 }
+async function loadBillHistory(){
+  try {
+    const d = await (await fetch(`${api}/api/billing/history`)).json();
+    const st = {paid: 'оплачен', pending: 'ожидает', canceled: 'отменён', issued: 'выставлен'};
+    const rows = [];
+    for (const i of d.invoices || []) rows.push(`<tr><td>${esc(i.created.slice(0,10))}</td><td>счёт № ${esc(i.number)}</td>` +
+      `<td>${esc(i.tariff.toUpperCase())} · ${i.months} мес.</td><td>${i.amount.toLocaleString('ru-RU')} ₽</td><td>${st[i.status] || esc(i.status)}</td>` +
+      `<td><a href="/api/billing/invoice/${i.id}.pdf">счёт</a>${i.status === 'paid' ? ` · <a href="/api/billing/invoice/${i.id}/act.pdf">акт</a>` : ''}</td></tr>`);
+    for (const p of d.payments || []) rows.push(`<tr><td>${esc(new Date(p.created * 1000).toISOString().slice(0,10))}</td>` +
+      `<td>${p.kind === 'autopay' ? 'автопродление' : 'онлайн-оплата'}</td><td>${esc(p.tariff.toUpperCase())} · ${p.months || 1} мес.</td>` +
+      `<td>${p.amount ? p.amount.toLocaleString('ru-RU') + ' ₽' : '—'}</td><td>${st[p.status] || esc(p.status)}</td><td></td></tr>`);
+    $('#histList').innerHTML = rows.length ? `<table class="tbl"><tr><th>дата</th><th>что</th><th>тариф</th><th>сумма</th><th>статус</th><th></th></tr>${rows.join('')}</table>`
+      : '<div class="note">Платежей пока не было.</div>';
+  } catch (_) {}
+}
+document.addEventListener('change', e => { if (e.target.id === 'billMonths') renderBillBtns(); });
 document.addEventListener('click', async e => {
+  if (e.target.id === 'billAutoOff') {
+    const r = await fetch(`${api}/api/billing/autopay`, {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({on: false})});
+    $('#billMsg').textContent = r.ok ? 'Автопродление отключено — оплаченный период сохранён.' : 'ошибка: ' + (await r.json()).detail;
+    loadBilling();
+    return;
+  }
   const free = e.target.closest('[data-free]');
   if (free) {                                   // даунгрейд на Free — сразу и бесплатно (этап K)
     $('#billMsg').textContent = 'переключаем…';
@@ -57629,10 +57707,34 @@ document.addEventListener('click', async e => {
   $('#billMsg').textContent = 'открываем оплату…';
   try {
     const r = await fetch(`${api}/api/billing/checkout`, {method: 'POST',
-      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tariff: buy.dataset.buy})});
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tariff: buy.dataset.buy,
+        months: +$('#billMonths').value, autopay: $('#billAutoWrap').style.display !== 'none' && $('#billAuto').checked})});
     if (!r.ok) throw new Error((await r.json()).detail || ('HTTP ' + r.status));
     location.href = (await r.json()).url;        // уходим на страницу провайдера
   } catch (err) { $('#billMsg').textContent = 'ошибка: ' + err.message; }
+});
+$('#invForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('#billMsg').textContent = 'выставляем счёт…';
+  try {
+    const r = await fetch(`${api}/api/billing/invoice`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({tariff: $('#invTariff').value, months: +$('#billMonths').value, company: $('#invCompany').value,
+        inn: $('#invInn').value, kpp: $('#invKpp').value, address: $('#invAddr').value})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    $('#billMsg').innerHTML = `Счёт № ${esc(d.invoice.number)} на ${d.invoice.amount.toLocaleString('ru-RU')} ₽ выставлен — <a href="${d.pdf}">скачать PDF</a>. Тариф включится после поступления оплаты.`;
+    loadBillHistory();
+  } catch (err) { $('#billMsg').textContent = 'ошибка: ' + err.message; }
+});
+$('#delForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!confirm('Удалить кабинет и все данные сайтов? Отменить нельзя.')) return;
+  const r = await fetch(`${api}/api/account/delete`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({password: $('#delPw').value})});
+  const d = await r.json();
+  if (!r.ok) { $('#delMsg').textContent = 'ошибка: ' + d.detail; return; }
+  alert(d.message);
+  location.href = '/';
 });
 
 /* возврат с оплаты: подтверждаем опросом статуса у провайдера (localhost ≠ webhook) */
@@ -58575,5 +58677,6 @@ $('#rlUrl') && $('#rlUrl').addEventListener('keydown', e => { if (e.key === 'Ent
   apply(cur(), false);
 })();
 </script>
+<script src="/static/site.js" defer></script>
 </body>
 </html>

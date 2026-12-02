@@ -77,6 +77,14 @@ def set_key(email: str, key: str) -> str:
         return _set_key_unlocked(email, key)
 
 
+def forget(email: str) -> None:
+    """Удалить все данные позиций/ИКС пользователя (удаление кабинета)."""
+    with _LOCK:
+        data = load()
+        data["users"].pop(email, None)
+        save(data)
+
+
 def get_key(email: str) -> str:
     return (user(email).get("apikey") or "").strip()
 

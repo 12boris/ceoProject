@@ -89,14 +89,42 @@ def _conn() -> sqlite3.Connection:
         con.execute("ALTER TABLE payments ADD COLUMN kind TEXT NOT NULL DEFAULT 'one_time'")
     except sqlite3.OperationalError:
         pass  # колонка уже есть
-    # миграция баз версии до этапа H: колонки 2FA в users
-    for ddl in ("ALTER TABLE users ADD COLUMN twofa_secret TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN twofa_enabled INTEGER NOT NULL DEFAULT 0"):
+    # миграции: недостающие колонки добавляются при первом открытии базы
+    for ddl in _MIGRATIONS:
         try:
             con.execute(ddl)
         except sqlite3.OperationalError:
             pass  # колонка уже есть
     return con
+
+
+_MIGRATIONS = (
+    # этап H: 2FA
+    "ALTER TABLE users ADD COLUMN twofa_secret TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN twofa_enabled INTEGER NOT NULL DEFAULT 0",
+    # 4.0: автоплатежи ЮKassa (id сохранённого способа оплаты, без данных карты)
+    "ALTER TABLE users ADD COLUMN autopay_method TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN autopay_title TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN autopay_months INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN autopay_fails INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN autopay_last TEXT NOT NULL DEFAULT ''",
+    # 4.0: согласие на обработку ПДн (152-ФЗ), подтверждение email, пробный период
+    "ALTER TABLE users ADD COLUMN consent_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN consent_ip TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN trial_until TEXT NOT NULL DEFAULT ''",
+    # 4.0: платежи — период и сумма
+    "ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN paid_at TEXT NOT NULL DEFAULT ''",
+    """CREATE TABLE IF NOT EXISTS invoices(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT UNIQUE NOT NULL,
+        email TEXT NOT NULL, tariff TEXT NOT NULL, months INTEGER NOT NULL,
+        amount INTEGER NOT NULL, company TEXT NOT NULL, inn TEXT NOT NULL,
+        kpp TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'issued', created TEXT NOT NULL,
+        paid_at TEXT NOT NULL DEFAULT '')""",
+)
 
 
 LEGACY_DEFAULT_PW = "admin12345"      # пароль старых версий — больше не допускается
@@ -324,11 +352,12 @@ def mark_paid(email: str, tariff: str, days: int = tariffs.PERIOD_DAYS) -> str:
 # 4. ПЛАТЕЖИ (таблица общая с billing_engine)
 # ══════════════════════════════════════════════════════════════════════════════
 def payment_new(ref: str, provider: str, provider_ref: str, email: str, tariff: str,
-                kind: str = "one_time") -> None:
+                kind: str = "one_time", months: int = 1, amount: int = 0) -> None:
     con = _conn()
-    con.execute("INSERT INTO payments(ref, provider_ref, provider, email, tariff, kind, status, created) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (ref, provider_ref, provider, _norm(email), tariff, kind, "pending", time.time()))
+    con.execute("INSERT INTO payments(ref, provider_ref, provider, email, tariff, kind, status, "
+                "created, months, amount) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (ref, provider_ref, provider, _norm(email), tariff, kind, "pending", time.time(),
+                 months, amount))
     con.commit()
     con.close()
 
@@ -353,10 +382,53 @@ def payment_claim(ref: str) -> bool:
     """Атомарно переводит платёж в paid. True — только у ОДНОГО вызывающего:
     confirm и webhook, пришедшие одновременно, не активируют тариф дважды."""
     con = _conn()
-    cur = con.execute("UPDATE payments SET status='paid' WHERE ref=? AND status<>'paid'", (ref,))
+    cur = con.execute("UPDATE payments SET status='paid', paid_at=? WHERE ref=? AND status<>'paid'",
+                      (datetime.now(timezone.utc).isoformat(timespec="seconds"), ref))
     con.commit()
     con.close()
     return cur.rowcount == 1
+
+
+def payments_list(email: str | None = None, limit: int = 200) -> list:
+    """История платежей: email=None — все (админ)."""
+    con = _conn()
+    if email is None:
+        rows = con.execute("SELECT * FROM payments ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+    else:
+        rows = con.execute("SELECT * FROM payments WHERE email=? ORDER BY created DESC LIMIT ?",
+                           (_norm(email), limit)).fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def user_row(email: str) -> dict | None:
+    """Полная строка пользователя БЕЗ хэша пароля и секрета 2FA (для служебных нужд)."""
+    con = _conn()
+    row = con.execute("SELECT * FROM users WHERE email=?", (_norm(email),)).fetchone()
+    con.close()
+    if not row:
+        return None
+    d = dict(row)
+    d.pop("pw", None)
+    d.pop("twofa_secret", None)
+    return d
+
+
+def update_user(email: str, **fields) -> None:
+    """Обновить служебные поля пользователя (белый список колонок)."""
+    allowed = {"autopay_method", "autopay_title", "autopay_months", "autopay_fails",
+               "autopay_last", "consent_at", "consent_ip", "verified", "trial_until",
+               "tariff", "paid_until"}
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"Нельзя менять поля: {', '.join(sorted(bad))}")
+    if not fields:
+        return
+    con = _conn()
+    con.execute("UPDATE users SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE email=?",
+                (*fields.values(), _norm(email)))
+    con.commit()
+    con.close()
 
 
 def payment_mark(ref: str, status: str) -> None:

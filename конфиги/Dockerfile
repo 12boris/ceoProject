@@ -9,7 +9,9 @@ WORKDIR /app
 
 # зависимости — отдельным слоем (кэш между сборками)
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir -r requirements.txt   # DejaVu — кириллица в PDF
 
 # код приложения (тесты и локальные данные в образ не попадают — см. .dockerignore)
 COPY . .
