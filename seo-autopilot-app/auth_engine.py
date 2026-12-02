@@ -30,7 +30,9 @@ hmac + base64 из stdlib. Вход с включённой 2FA: пароль �
 База старой версии мигрирует автоматически (добавление таблиц и колонок).
 """
 
+import config
 import base64
+import logging
 import hashlib
 import hmac
 import os
@@ -44,7 +46,8 @@ from pathlib import Path
 
 import tariffs
 
-DB = Path(__file__).with_name("auth.db")
+DB = config.data_path("auth.db")
+log = logging.getLogger("seoap.auth")
 SESSION_DAYS = 7
 MIN_PW = 8
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -56,9 +59,18 @@ RECOVERY_N = 8          # одноразовых кодов восстановл
 # ══════════════════════════════════════════════════════════════════════════════
 # 1. БАЗА
 # ══════════════════════════════════════════════════════════════════════════════
+_WAL_DONE: set = set()
+
+
 def _conn() -> sqlite3.Connection:
     con = sqlite3.connect(DB, timeout=10)
     con.row_factory = sqlite3.Row
+    if str(DB) not in _WAL_DONE:            # WAL: чтения не ждут записей (несколько воркеров)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
+        _WAL_DONE.add(str(DB))
     con.executescript("""
     CREATE TABLE IF NOT EXISTS users(
         email TEXT PRIMARY KEY, pw TEXT NOT NULL, role TEXT NOT NULL,
@@ -86,9 +98,8 @@ def _conn() -> sqlite3.Connection:
         con.execute("ALTER TABLE payments ADD COLUMN kind TEXT NOT NULL DEFAULT 'one_time'")
     except sqlite3.OperationalError:
         pass  # колонка уже есть
-    # миграция баз версии до этапа H: колонки 2FA в users
-    for ddl in ("ALTER TABLE users ADD COLUMN twofa_secret TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN twofa_enabled INTEGER NOT NULL DEFAULT 0"):
+    # миграции: недостающие колонки добавляются при первом открытии базы
+    for ddl in _MIGRATIONS:
         try:
             con.execute(ddl)
         except sqlite3.OperationalError:
@@ -96,15 +107,91 @@ def _conn() -> sqlite3.Connection:
     return con
 
 
+_MIGRATIONS = (
+    # этап H: 2FA
+    "ALTER TABLE users ADD COLUMN twofa_secret TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN twofa_enabled INTEGER NOT NULL DEFAULT 0",
+    # 4.0: автоплатежи ЮKassa (id сохранённого способа оплаты, без данных карты)
+    "ALTER TABLE users ADD COLUMN autopay_method TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN autopay_title TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN autopay_months INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN autopay_fails INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN autopay_last TEXT NOT NULL DEFAULT ''",
+    # 4.0: согласие на обработку ПДн (152-ФЗ), подтверждение email, пробный период
+    "ALTER TABLE users ADD COLUMN consent_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN consent_ip TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN trial_until TEXT NOT NULL DEFAULT ''",
+    # 4.0: платежи — период и сумма
+    # 4.0: каналы уведомлений клиента (email и Telegram)
+    "ALTER TABLE users ADD COLUMN notify_email TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN notify_email_on INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN tg_chat TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN notify_tg_on INTEGER NOT NULL DEFAULT 1",
+    # 4.0: мультиарендность — клиент, которого ведёт агентство (email агентства)
+    "ALTER TABLE users ADD COLUMN agency TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN reports_on INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN paid_at TEXT NOT NULL DEFAULT ''",
+    """CREATE TABLE IF NOT EXISTS api_keys(
+        id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+        key_hash TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, created TEXT NOT NULL,
+        last_used TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS invoices(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT UNIQUE NOT NULL,
+        email TEXT NOT NULL, tariff TEXT NOT NULL, months INTEGER NOT NULL,
+        amount INTEGER NOT NULL, company TEXT NOT NULL, inn TEXT NOT NULL,
+        kpp TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'issued', created TEXT NOT NULL,
+        paid_at TEXT NOT NULL DEFAULT '')""",
+)
+
+
+LEGACY_DEFAULT_PW = "admin12345"      # пароль старых версий — больше не допускается
+ADMIN_PW_FILE = "admin_password.txt"   # сюда пишется сгенерированный пароль админа
+
+
+def _admin_initial_password() -> tuple[str, bool]:
+    """Пароль админа: ADMIN_PASSWORD из keys.env или случайный (generated=True).
+
+    Случайный пароль записывается в файл admin_password.txt в папке данных
+    (права 600) и печатается в лог один раз — его нужно сменить после входа.
+    """
+    pw = os.getenv("ADMIN_PASSWORD", "").strip()
+    if pw and pw != LEGACY_DEFAULT_PW and len(pw) >= MIN_PW:
+        return pw, False
+    pw = secrets.token_urlsafe(12)
+    f = config.data_path(ADMIN_PW_FILE)
+    f.write_text(f"admin@local\n{pw}\n", encoding="utf-8")
+    try:
+        os.chmod(f, 0o600)
+    except OSError:
+        pass
+    log.warning("ADMIN_PASSWORD не задан (или слишком простой) — сгенерирован пароль "
+                "админа, он записан в %s. Войдите и смените его.", f)
+    return pw, True
+
+
 def bootstrap_admin() -> None:
-    """Создаёт админа при первом запуске. Пароль не перезаписывает существующий."""
+    """Создаёт админа при первом запуске. Существующий пароль не трогает —
+    кроме заводского admin12345 старых версий: он заменяется (ADMIN_PASSWORD
+    или случайный пароль в admin_password.txt), иначе в систему зайдёт любой."""
     con = _conn()
-    if not con.execute("SELECT 1 FROM users WHERE email='admin@local'").fetchone():
-        pw = os.getenv("ADMIN_PASSWORD", "").strip() or "admin12345"
+    row = con.execute("SELECT pw FROM users WHERE email='admin@local'").fetchone()
+    if not row:
+        pw, _ = _admin_initial_password()
         con.execute("INSERT INTO users(email, pw, role, tariff, created) VALUES(?,?,?,?,?)",
                     ("admin@local", hash_password(pw), "admin", "agency",
                      datetime.now(timezone.utc).isoformat(timespec="seconds")))
         con.commit()
+    elif verify_password(LEGACY_DEFAULT_PW, row["pw"]):
+        pw, _ = _admin_initial_password()
+        con.execute("UPDATE users SET pw=? WHERE email='admin@local'", (hash_password(pw),))
+        con.execute("DELETE FROM sessions WHERE email='admin@local'")
+        con.commit()
+        log.warning("Заводской пароль admin12345 заменён (см. ADMIN_PASSWORD / %s).",
+                    ADMIN_PW_FILE)
     con.close()
     # аварийный выключатель (этап H/J): потеряны и телефон, и коды восстановления —
     # снимаем и 2FA, и принудительный режим, иначе админ зациклится на подключении
@@ -159,13 +246,35 @@ def create_user(email: str, pw: str, role: str = "client", tariff: str = "free")
     con.close()
 
 
+def register(email: str, pw: str, consent_ip: str = "", verified: bool = True,
+             trial_tariff: str = "", trial_days: int = 0) -> dict:
+    """Самостоятельная регистрация клиента: согласие на обработку ПДн
+    фиксируется (время + IP), опционально — пробный период платного тарифа."""
+    create_user(email, pw, "client", "free")
+    email = _norm(email)
+    now = datetime.now(timezone.utc)
+    fields = {"consent_at": now.isoformat(timespec="seconds"), "consent_ip": consent_ip[:64],
+              "verified": 1 if verified else 0}
+    if trial_tariff and trial_days > 0 and trial_tariff in tariffs.TARIFFS:
+        until = (now + timedelta(days=trial_days)).isoformat(timespec="seconds")
+        fields.update(tariff=trial_tariff, paid_until=until, trial_until=until)
+    update_user(email, **fields)
+    return user_row(email)
+
+
+def is_verified(email: str) -> bool:
+    u = user_row(email)
+    return bool(u and u.get("verified", 1))
+
+
 def remove_user(email: str) -> bool:
     email = _norm(email)
     if email == "admin@local":
         raise ValueError("Нельзя удалить встроенного администратора.")
     con = _conn()
     cur = con.execute("DELETE FROM users WHERE email=?", (email,))
-    con.execute("DELETE FROM sessions WHERE email=?", (email,))
+    for table in ("sessions", "tokens", "recovery", "api_keys"):
+        con.execute(f"DELETE FROM {table} WHERE email=?", (email,))
     con.commit()
     con.close()
     return cur.rowcount > 0
@@ -196,8 +305,8 @@ def validate_session(token: str) -> dict | None:
     if not row or row["expires"] < time.time():
         con.close()
         return None
-    user = con.execute("SELECT email, role, tariff, paid_until, created FROM users WHERE email=?",
-                       (row["email"],)).fetchone()
+    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users WHERE email=?", (row["email"],)).fetchone()
     con.close()
     return user_info(dict(user)) if user else None
 
@@ -223,10 +332,25 @@ def set_password(email: str, old: str, new: str) -> None:
     con.close()
 
 
+def drop_sessions(email: str, keep: str = "") -> None:
+    """Завершить все сессии пользователя (кроме keep) — после смены пароля."""
+    con = _conn()
+    con.execute("DELETE FROM sessions WHERE email=? AND token<>?", (_norm(email), keep))
+    con.commit()
+    con.close()
+
+
 def active_tariff(user: dict) -> str:
-    """Оплаченный тариф или Free, если срок вышел (админ — без ограничений)."""
+    """Оплаченный тариф или Free, если срок вышел (админ — без ограничений).
+    Клиент агентства живёт на тарифе своего агентства."""
     if user.get("role") == "admin":
         return "agency"
+    if user.get("agency"):
+        con = _conn()
+        ag = con.execute("SELECT email, role, tariff, paid_until FROM users WHERE email=?",
+                         (user["agency"],)).fetchone()
+        con.close()
+        return active_tariff(dict(ag)) if ag else "free"
     pu = (user.get("paid_until") or "")[:19]
     if pu:
         try:
@@ -240,16 +364,21 @@ def active_tariff(user: dict) -> str:
 def user_info(u: dict) -> dict:
     """Наружу: без хэша. Лимиты — по активному тарифу (сайты + страницы обхода)."""
     t = active_tariff(u)
+    agency = u.get("agency") or ""
     return {"email": u["email"], "role": u["role"], "tariff": u["tariff"],
+            "agency": agency, "managed": bool(agency),
+            "is_agency": u["role"] == "client" and not agency and t == "agency",
             "active_tariff": t, "limit": tariffs.limit_for(t),
             "crawl_pages": tariffs.crawl_pages_for(t),
-            "paid_until": u.get("paid_until", ""), "created": u.get("created", "")}
+            "paid_until": u.get("paid_until", ""), "created": u.get("created", ""),
+            "trial": bool(u.get("trial_until")) and u.get("trial_until") == u.get("paid_until")
+            and t != "free"}
 
 
 def list_users() -> list:
     con = _conn()
-    rows = con.execute("SELECT email, role, tariff, paid_until, created FROM users "
-                       "ORDER BY created DESC").fetchall()
+    rows = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users ORDER BY created DESC").fetchall()
     con.close()
     return [user_info(dict(r)) for r in rows]
 
@@ -278,11 +407,12 @@ def mark_paid(email: str, tariff: str, days: int = tariffs.PERIOD_DAYS) -> str:
 # 4. ПЛАТЕЖИ (таблица общая с billing_engine)
 # ══════════════════════════════════════════════════════════════════════════════
 def payment_new(ref: str, provider: str, provider_ref: str, email: str, tariff: str,
-                kind: str = "one_time") -> None:
+                kind: str = "one_time", months: int = 1, amount: int = 0) -> None:
     con = _conn()
-    con.execute("INSERT INTO payments(ref, provider_ref, provider, email, tariff, kind, status, created) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (ref, provider_ref, provider, _norm(email), tariff, kind, "pending", time.time()))
+    con.execute("INSERT INTO payments(ref, provider_ref, provider, email, tariff, kind, status, "
+                "created, months, amount) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (ref, provider_ref, provider, _norm(email), tariff, kind, "pending", time.time(),
+                 months, amount))
     con.commit()
     con.close()
 
@@ -301,6 +431,60 @@ def payment_by_provider_ref(provider_ref: str, provider: str = "yookassa") -> di
                       (provider_ref, provider)).fetchone()
     con.close()
     return dict(row) if row else None
+
+
+def payment_claim(ref: str) -> bool:
+    """Атомарно переводит платёж в paid. True — только у ОДНОГО вызывающего:
+    confirm и webhook, пришедшие одновременно, не активируют тариф дважды."""
+    con = _conn()
+    cur = con.execute("UPDATE payments SET status='paid', paid_at=? WHERE ref=? AND status<>'paid'",
+                      (datetime.now(timezone.utc).isoformat(timespec="seconds"), ref))
+    con.commit()
+    con.close()
+    return cur.rowcount == 1
+
+
+def payments_list(email: str | None = None, limit: int = 200) -> list:
+    """История платежей: email=None — все (админ)."""
+    con = _conn()
+    if email is None:
+        rows = con.execute("SELECT * FROM payments ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+    else:
+        rows = con.execute("SELECT * FROM payments WHERE email=? ORDER BY created DESC LIMIT ?",
+                           (_norm(email), limit)).fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def user_row(email: str) -> dict | None:
+    """Полная строка пользователя БЕЗ хэша пароля и секрета 2FA (для служебных нужд)."""
+    con = _conn()
+    row = con.execute("SELECT * FROM users WHERE email=?", (_norm(email),)).fetchone()
+    con.close()
+    if not row:
+        return None
+    d = dict(row)
+    d.pop("pw", None)
+    d.pop("twofa_secret", None)
+    return d
+
+
+def update_user(email: str, **fields) -> None:
+    """Обновить служебные поля пользователя (белый список колонок)."""
+    allowed = {"autopay_method", "autopay_title", "autopay_months", "autopay_fails",
+               "autopay_last", "consent_at", "consent_ip", "verified", "trial_until",
+               "tariff", "paid_until", "notify_email", "notify_email_on", "tg_chat",
+               "notify_tg_on", "agency", "reports_on"}
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"Нельзя менять поля: {', '.join(sorted(bad))}")
+    if not fields:
+        return
+    con = _conn()
+    con.execute("UPDATE users SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE email=?",
+                (*fields.values(), _norm(email)))
+    con.commit()
+    con.close()
 
 
 def payment_mark(ref: str, status: str) -> None:
@@ -354,6 +538,7 @@ def set_password_direct(email: str, new: str) -> None:
         raise ValueError(f"Пароль от {MIN_PW} символов.")
     con = _conn()
     cur = con.execute("UPDATE users SET pw=? WHERE email=?", (hash_password(new), _norm(email)))
+    con.execute("DELETE FROM sessions WHERE email=?", (_norm(email),))   # старые сессии — вон
     con.commit()
     con.close()
     if cur.rowcount == 0:
@@ -548,3 +733,68 @@ def delete_setting(key: str) -> None:
 def twofa_enforced() -> bool:
     """«Требовать 2FA для всех кабинетов» — флаг, который задаёт админ (этап J)."""
     return get_setting("2fa_enforce") == "1"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. API-КЛЮЧИ (4.0): доступ к API без браузера — заголовок
+#    Authorization: Bearer seoap_…  (или X-API-Key). Храним только sha256.
+# ══════════════════════════════════════════════════════════════════════════════
+API_KEY_PREFIX = "seoap_"
+MAX_API_KEYS = 5
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def api_key_new(email: str, name: str = "") -> dict:
+    email = _norm(email)
+    con = _conn()
+    n = con.execute("SELECT COUNT(*) AS n FROM api_keys WHERE email=?", (email,)).fetchone()["n"]
+    if n >= MAX_API_KEYS:
+        con.close()
+        raise ValueError(f"Не больше {MAX_API_KEYS} ключей — удалите ненужный.")
+    key = API_KEY_PREFIX + secrets.token_urlsafe(30)
+    row = {"id": secrets.token_hex(6), "name": (name or "").strip()[:60], "prefix": key[:12],
+           "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    con.execute("INSERT INTO api_keys(id, email, name, key_hash, prefix, created) VALUES(?,?,?,?,?,?)",
+                (row["id"], email, row["name"], _key_hash(key), row["prefix"], row["created"]))
+    con.commit()
+    con.close()
+    return row | {"key": key}                   # сам ключ — только здесь, один раз
+
+
+def api_keys_list(email: str) -> list:
+    con = _conn()
+    rows = con.execute("SELECT id, name, prefix, created, last_used FROM api_keys WHERE email=? "
+                       "ORDER BY created", (_norm(email),)).fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def api_key_delete(email: str, kid: str) -> bool:
+    con = _conn()
+    cur = con.execute("DELETE FROM api_keys WHERE id=? AND email=?", (kid, _norm(email)))
+    con.commit()
+    con.close()
+    return cur.rowcount > 0
+
+
+def api_key_user(key: str) -> dict | None:
+    """Ключ → пользователь (как validate_session) или None."""
+    if not key or not key.startswith(API_KEY_PREFIX) or len(key) > 100:
+        return None
+    con = _conn()
+    row = con.execute("SELECT id, email, last_used FROM api_keys WHERE key_hash=?",
+                      (_key_hash(key),)).fetchone()
+    if not row:
+        con.close()
+        return None
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if row["last_used"][:16] != now[:16]:          # не пишем в базу на каждый запрос
+        con.execute("UPDATE api_keys SET last_used=? WHERE id=?", (now, row["id"]))
+        con.commit()
+    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users WHERE email=?", (row["email"],)).fetchone()
+    con.close()
+    return user_info(dict(user)) if user else None

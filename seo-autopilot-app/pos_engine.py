@@ -15,7 +15,13 @@ OAuth — поэтому сервис хранит замеры, внесённ�
 """
 from __future__ import annotations
 
+import asyncio
+import config
+import jsonstore
+import secretbox
 import json
+import secrets
+import threading
 import re
 import time
 from datetime import date
@@ -24,27 +30,26 @@ from urllib.parse import urlparse
 
 import httpx
 
-STORE = Path(__file__).with_name("positions.json")
+STORE = config.data_path("positions.json")
 DAILY_LIMIT = 30          # проверок позиций на кабинет в сутки
 XML_URL = "https://yandex.ru/search/xml"
 
 
 # ── хранилище ────────────────────────────────────────────────────────────────
+# load → изменить → save под одной блокировкой (sync-эндпоинты идут в пуле потоков)
+_LOCK = threading.RLock()
+
+
 def _empty() -> dict:
     return {"users": {}}
 
 
 def load() -> dict:
-    try:
-        return json.loads(STORE.read_text(encoding="utf-8"))
-    except Exception:
-        return _empty()
+    return jsonstore.load(STORE, _empty())
 
 
 def save(data: dict) -> None:
-    tmp = STORE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(STORE)
+    jsonstore.save(STORE, data)
 
 
 def user(email: str) -> dict:
@@ -57,17 +62,31 @@ def user(email: str) -> dict:
     return u
 
 
-def set_key(email: str, key: str) -> str:
+def _set_key_unlocked(email: str, key: str) -> str:
     u = user(email)
-    u["apikey"] = (key or "").strip()
+    plain = (key or "").strip()
+    u["apikey"] = secretbox.seal(plain)            # ключ клиента хранится зашифрованным
     data = load()
     data["users"][email] = u
     save(data)
-    return (u["apikey"][:4] + "…" + u["apikey"][-3:]) if len(u["apikey"]) > 9 else "…"
+    return (plain[:4] + "…" + plain[-3:]) if len(plain) > 9 else "…"
+
+
+def set_key(email: str, key: str) -> str:
+    with _LOCK:
+        return _set_key_unlocked(email, key)
+
+
+def forget(email: str) -> None:
+    """Удалить все данные позиций/ИКС пользователя (удаление кабинета)."""
+    with _LOCK:
+        data = load()
+        data["users"].pop(email, None)
+        save(data)
 
 
 def get_key(email: str) -> str:
-    return (user(email).get("apikey") or "").strip()
+    return secretbox.open_((user(email).get("apikey") or "").strip())
 
 
 def quota_left(email: str) -> int:
@@ -80,7 +99,7 @@ def quota_left(email: str) -> int:
     return max(0, DAILY_LIMIT - int(q.get("n", 0)))
 
 
-def _spend(email: str) -> None:
+def _spend_unlocked(email: str) -> None:
     u = user(email)
     today = date.today().isoformat()
     q = u.get("quota") or {}
@@ -93,6 +112,11 @@ def _spend(email: str) -> None:
     save(data)
 
 
+def _spend(email: str) -> None:
+    with _LOCK:
+        return _spend_unlocked(email)
+
+
 # ── история ──────────────────────────────────────────────────────────────────
 def _norm_host(s: str) -> str:
     h = (s or "").strip().lower()
@@ -101,7 +125,7 @@ def _norm_host(s: str) -> str:
     return h[4:] if h.startswith("www.") else h
 
 
-def add_ics(email: str, host: str, value: float) -> dict:
+def _add_ics_unlocked(email: str, host: str, value: float) -> dict:
     u = user(email)
     h = _norm_host(host)
     if not h or "." not in h:
@@ -112,6 +136,11 @@ def add_ics(email: str, host: str, value: float) -> dict:
     lst.append({"ts": time.strftime("%Y-%m-%d %H:%M"), "val": round(float(value), 1)})
     data = load(); data["users"][email] = u; save(data)
     return ics_history(email, h)
+
+
+def add_ics(email: str, host: str, value: float) -> dict:
+    with _LOCK:
+        return _add_ics_unlocked(email, host, value)
 
 
 def ics_history(email: str, host: str) -> dict:
@@ -137,13 +166,18 @@ def ics_hosts(email: str) -> list:
     return sorted(out, key=lambda x: x["host"])
 
 
-def add_pos(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
+def _add_pos_unlocked(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
     u = user(email)
     h = _norm_host(host)
     key = f"{int(lr)}:{(query or '').strip().lower()}"
     u["pos"].setdefault(h, {}).setdefault(key, []).append(
         {"ts": time.strftime("%Y-%m-%d %H:%M"), "rank": rank, "depth": depth})
     data = load(); data["users"][email] = u; save(data)
+
+
+def add_pos(email: str, host: str, lr: int, query: str, rank, depth: int) -> None:
+    with _LOCK:
+        return _add_pos_unlocked(email, host, lr, query, rank, depth)
 
 
 def pos_history(email: str, host: str, lr: int, query: str) -> list:
@@ -210,3 +244,113 @@ async def check(apikey: str, lr: int, query: str, host: str, depth: int = 50) ->
                 break
     return {"ok": True, "rank": None, "total": total, "pages": pages,
             "depth": depth, "top": seen[:3], "host": host, "query": q, "lr": int(lr)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.0: ОТСЛЕЖИВАНИЕ ЗАПРОСОВ — ежедневный съём позиций по списку
+# ══════════════════════════════════════════════════════════════════════════════
+def _tracked(u: dict) -> list:
+    return u.setdefault("tracked", [])
+
+
+def track_add(email: str, host: str, queries: list, lr: int, depth: int, limit: int) -> dict:
+    """Добавить запросы в ежедневный съём. limit — по тарифу (сколько всего запросов)."""
+    h = _norm_host(host)
+    if not h or "." not in h:
+        raise ValueError("домен похож на опечатку — нужен вид site.ru")
+    qs = []
+    for q in queries:
+        q = re.sub(r"\s+", " ", (q or "").strip().lower())[:200]
+        if q and q not in qs:
+            qs.append(q)
+    if not qs:
+        raise ValueError("добавьте хотя бы один запрос (по одному в строке)")
+    with _LOCK:
+        data = load()
+        u = data["users"].setdefault(email, {})
+        tr = _tracked(u)
+        have = {(t["host"], t["lr"], t["query"]) for t in tr}
+        new = [q for q in qs if (h, int(lr), q) not in have]
+        if len(tr) + len(new) > limit:
+            raise ValueError(f"Лимит тарифа — {limit} запросов в отслеживании "
+                             f"(сейчас {len(tr)}, добавляете {len(new)}).")
+        for q in new:
+            tr.append({"id": secrets.token_hex(5), "host": h, "query": q,
+                       "lr": int(lr), "depth": int(depth), "added": time.strftime("%Y-%m-%d")})
+        save(data)
+    return {"added": len(new), "skipped": len(qs) - len(new), "total": len(tr)}
+
+
+def track_remove(email: str, tid: str) -> bool:
+    with _LOCK:
+        data = load()
+        tr = _tracked(data["users"].setdefault(email, {}))
+        keep = [t for t in tr if t["id"] != tid]
+        if len(keep) == len(tr):
+            return False
+        data["users"][email]["tracked"] = keep
+        save(data)
+        return True
+
+
+def track_list(email: str) -> list:
+    u = load()["users"].get(email, {})
+    out = []
+    for t in _tracked(u):
+        hist = u.get("pos", {}).get(t["host"], {}).get(f"{t['lr']}:{t['query']}", [])
+        cur = hist[-1] if hist else None
+        prev = hist[-2] if len(hist) >= 2 else None
+        delta = None
+        if cur and prev and cur.get("rank") and prev.get("rank"):
+            delta = prev["rank"] - cur["rank"]           # + — выросли
+        out.append(t | {"rank": cur.get("rank") if cur else None,
+                        "checked": cur.get("ts") if cur else "", "delta": delta,
+                        "history": [{"ts": x["ts"], "rank": x.get("rank")} for x in hist[-30:]]})
+    return out
+
+
+def _due(t: dict, u: dict, today: str) -> bool:
+    hist = u.get("pos", {}).get(t["host"], {}).get(f"{t['lr']}:{t['query']}", [])
+    return not hist or not hist[-1]["ts"].startswith(today)
+
+
+async def track_run(email: str, max_checks: int = 1000) -> dict:
+    """Проверить все запросы пользователя, ещё не проверенные сегодня."""
+    u = load()["users"].get(email, {})
+    key = secretbox.open_((u.get("apikey") or "").strip())
+    if not key:
+        return {"checked": 0, "error": "нет ключа Search API"}
+    today = time.strftime("%Y-%m-%d")
+    done, errors = 0, []
+    for t in [t for t in _tracked(u) if _due(t, u, today)][:max_checks]:
+        try:
+            res = await check(key, t["lr"], t["query"], t["host"], t["depth"])
+            add_pos(email, t["host"], t["lr"], t["query"], res.get("rank"), t["depth"])
+            done += 1
+        except Exception as e:                       # одна ошибка не останавливает остальные
+            errors.append(f"{t['query']}: {e}")
+            if "HTTP 4" in str(e):                   # ключ/лимиты — дальше нет смысла
+                break
+        await asyncio.sleep(0.3)                     # бережём лимиты Search API
+    return {"checked": done, "errors": errors[:5]}
+
+
+async def track_sweep() -> list:
+    out = []
+    for email, u in load()["users"].items():
+        if _tracked(u) and (u.get("apikey") or "").strip():
+            out.append({"email": email, **await track_run(email)})
+    return out
+
+
+async def track_loop():
+    """Фоновая задача: раз в час — запросы, не проверенные сегодня
+    (фактически один съём в сутки на запрос)."""
+    import logging
+    log = logging.getLogger("seoap.positions")
+    while True:
+        try:
+            await track_sweep()
+        except Exception:
+            log.exception("Съём позиций упал")
+        await asyncio.sleep(3600)

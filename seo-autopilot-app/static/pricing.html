@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Тарифы — SEO-Автопилот</title>
+<meta name="description" content="Тарифы SEO-Автопилота: Free, Pro и Agency. Мониторинг сайтов, обход, позиции, white-label отчёты. Оплата картой, СБП или по счёту для юрлиц.">
+<link rel="canonical" href="/pricing">
+<link rel="stylesheet" href="/static/page.css">
+<script>try{var t=localStorage.getItem("v2theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="/"><i></i>SEO·АВТОПИЛОТ</a>
+  <nav><a href="/check">Проверить сайт</a><a href="/dashboard">Войти</a></nav>
+</header>
+<main>
+  <h1>Тарифы</h1>
+  <p class="lead" id="lead">Начните бесплатно. Платные тарифы — помесячно или со скидкой за длинный период.</p>
+  <div class="periods" id="periods"></div>
+  <div class="plans" id="plans"></div>
+  <div class="faq">
+    <details><summary>Как оплатить?</summary><p>Картой РФ, через СБП или ЮMoney — чек придёт на email. Юрлица и ИП выставляют счёт в кабинете и получают акт после оплаты.</p></details>
+    <details><summary>Можно отменить?</summary><p>Да. Автопродление отключается в кабинете в один клик, оплаченный период сохраняется. Возврат за неиспользованные дни — по <a href="/legal/offer">оферте</a>.</p></details>
+    <details><summary>Что будет, когда срок закончится?</summary><p>Кабинет перейдёт на Free, данные сайтов сохранятся. Продлите тариф — всё вернётся.</p></details>
+    <details><summary>Где хранятся данные?</summary><p>Подробно — в <a href="/legal/privacy">политике обработки персональных данных</a>. Данные карт мы не получаем: платежи обрабатывает ЮKassa.</p></details>
+  </div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const FEAT = {
+  free: ['1 сайт под мониторингом', 'обход до 5 страниц', 'экспресс-аудит и SEO-балл', 'алерты в кабинете'],
+  pro: ['5 сайтов под мониторингом', 'обход до 15 страниц', 'позиции: до 100 запросов', 'AI-улучшения title и description', 'PDF-отчёты, Telegram и email-алерты'],
+  agency: ['20 сайтов под мониторингом', 'обход до 50 страниц', 'позиции: до 500 запросов', 'white-label отчёты под ваш бренд', 'кабинеты для клиентов, вебхуки, API']
+};
+let D = null, M = '1';
+function render(){
+  $('#periods').innerHTML = Object.entries(D.discounts).map(([m, d]) =>
+    `<button data-m="${m}" class="${m === M ? 'on' : ''}">${m} мес.${d ? ' −' + d + '%' : ''}</button>`).join('');
+  const card = (id, title, price, per, hot) => `<div class="card plan${hot ? ' hot' : ''}"><h3>${title}</h3>
+    <div class="price">${price}</div><div class="per">${per}</div>
+    <ul>${FEAT[id].map(f => '<li>' + f + '</li>').join('')}</ul>
+    <a class="btn${hot ? '' : ' ghost'}" href="/dashboard?signup=1&plan=${id}">${id === 'free' ? 'Начать бесплатно' : (D.trial_tariff === id ? 'Попробовать ' + D.trial_days + ' дней бесплатно' : 'Подключить')}</a></div>`;
+  const p = id => D.prices[id].periods[M];
+  const per = id => M === '1' ? 'в месяц' : `за ${M} мес. · ${Math.round(p(id).rub / +M).toLocaleString('ru-RU')} ₽/мес`;
+  $('#plans').innerHTML = card('free', 'Free', '0 ₽', 'навсегда', false) +
+    card('pro', 'Pro', p('pro').rub.toLocaleString('ru-RU') + ' ₽', per('pro'), true) +
+    card('agency', 'Agency', p('agency').rub.toLocaleString('ru-RU') + ' ₽', per('agency'), false);
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) { M = b.dataset.m; render(); } });
+fetch('/api/public/prices').then(r => r.json()).then(d => {
+  D = d;
+  if (d.trial_tariff) $('#lead').textContent = `Начните бесплатно: ${d.trial_days} дней тарифа ${d.trial_tariff.toUpperCase()} при регистрации, без привязки карты.`;
+  render();
+});
+</script>
+<script src="/static/site.js" defer></script>
+</body>
+</html>
