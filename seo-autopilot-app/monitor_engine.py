@@ -54,6 +54,7 @@ import audit_engine
 import auth_engine
 import crawl_engine
 import tariffs
+import tenancy
 import tg_engine
 import webhook_engine
 import ws_engine
@@ -119,7 +120,8 @@ async def _notify(site_url: str, owner: str, alerts: list) -> None:
     if not alerts:
         return
     for name, coro in (
-            ("webhook", lambda: webhook_engine.dispatch(webhook_engine.alert_event(site_url, alerts))),
+            ("webhook", lambda: webhook_engine.dispatch(webhook_engine.alert_event(site_url, alerts),
+                                                        site_agency=tenancy.agency_of(owner))),
             ("ws", lambda: ws_engine.alert_events(site_url, alerts, owner=owner)),
             ("push", lambda: tg_engine.notify_site(site_url, alerts, owner=owner))):
         try:
@@ -337,7 +339,8 @@ async def check_site(site_id: str) -> dict:
 
 
 async def add_site(url: str, interval_h: int, competitors: list, owner: str = "",
-                   crawl_weekly: bool = False, max_owned: int | None = None) -> dict:
+                   crawl_weekly: bool = False, max_owned: int | None = None,
+                   pool: set | None = None) -> dict:
     """Добавляет сайт и СРАЗУ делает первый прогон (пользователь видит базу).
     max_owned — лимит тарифа владельца, перепроверяется в транзакции (два
     одновременных добавления не обойдут лимит)."""
@@ -355,7 +358,7 @@ async def add_site(url: str, interval_h: int, competitors: list, owner: str = ""
         if any(s["url"] == url for s in data["sites"]):
             raise ValueError(f"«{url}» уже под мониторингом.")
         if max_owned is not None and \
-                sum(1 for s in data["sites"] if s.get("owner") == owner) >= max_owned:
+                sum(1 for s in data["sites"] if _match_owner(s, pool or owner)) >= max_owned:
             raise LimitError(f"Лимит тарифа: {max_owned} сайт(ов).")
         data["sites"].append(site)
     with _FILE_LOCK:                      # _update пишет файл, только если apply не упал
@@ -453,10 +456,19 @@ def scheduler_status() -> dict:
             "last_error": _SCHED.get("last_error", "")}
 
 
-def list_sites(owner_email: str | None = None) -> dict:
-    """owner_email=None → все сайты (админ); email → только его сайты (клиент)."""
+def _match_owner(site: dict, owners) -> bool:
+    """owners: None — все; str — один владелец; set — любой из набора."""
+    if owners is None:
+        return True
+    if isinstance(owners, str):
+        return site.get("owner") == owners
+    return site.get("owner") in owners
+
+
+def list_sites(owners=None) -> dict:
+    """owners=None → все сайты (админ); email или набор email → только их сайты."""
     data = _load()
-    rows = [s for s in data["sites"] if owner_email is None or s.get("owner") == owner_email]
+    rows = [s for s in data["sites"] if _match_owner(s, owners)]
     out = [{k: s.get(k) for k in ("id", "url", "interval_h", "last_run", "last_score",
                                   "delta", "added_at", "owner", "crawl_weekly", "crawl")}
            | {"alerts": s.get("alerts", [])[-5:],
@@ -471,14 +483,14 @@ def list_sites(owner_email: str | None = None) -> dict:
 # ══════════════════════════════════════════════════════════════════════════════
 # 4. ЕЖЕНЕДЕЛЬНЫЙ ДАЙДЖЕСТ: текст + .eml (+ SMTP, если задан)
 # ══════════════════════════════════════════════════════════════════════════════
-def weekly_digest(email: str | None = None) -> dict:
+def weekly_digest(email=None) -> dict:
     """Сводка за последние 7 дней: алерты + тренд баллов.
-    email=None → все сайты (админ); email → дайджест только своих сайтов."""
+    email=None → все сайты (админ); email или набор email → только их сайты."""
     data = _load()
     cutoff = _now() - timedelta(days=7)
     blocks, total_alerts, total_sites = [], 0, 0
     for s in data["sites"]:
-        if email is not None and s.get("owner") != email:
+        if not _match_owner(s, email):
             continue
         total_sites += 1
         week_alerts = [a for a in s.get("alerts", []) if a["ts"] >= cutoff.isoformat(timespec="seconds")]
@@ -564,9 +576,9 @@ def is_valid_id(site_id: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-f]{12}", site_id))
 
 
-def owned_count(email: str) -> int:
-    """Сколько сайтов у клиента — для лимита тарифа (этап D)."""
-    return sum(1 for s in _load()["sites"] if s.get("owner") == email)
+def owned_count(owners) -> int:
+    """Сколько сайтов у владельца (или у набора владельцев — пул агентства)."""
+    return sum(1 for s in _load()["sites"] if _match_owner(s, owners))
 
 
 def assign_site(site_id: str, email: str) -> bool:

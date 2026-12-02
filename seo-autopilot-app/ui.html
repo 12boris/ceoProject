@@ -1301,24 +1301,25 @@ html[data-theme="dark"] .thbtn:hover{color:#fff;border-color:rgba(255,114,65,.5)
       </details>
     </div>
       <div class="card" id="clientsCard" style="display:none">
-      <div class="card-head"><h2>Клиенты · кабинеты</h2><span class="tag">только админ</span></div>
+      <div class="card-head"><h2>Клиенты · кабинеты</h2><span class="tag" id="clientsTag">админ и агентства</span></div>
       <form id="clientForm" class="zip-form">
         <div class="g-hint" style="width:100%"><span class="ar"></span>сюда — email клиента (он станет логином кабинета)</div>
         <input type="email" id="clientEmail" class="zip-domain" placeholder="email клиента" spellcheck="false" autocomplete="off" required>
         <div class="g-hint" style="width:100%"><span class="ar"></span>сюда — пароль кабинета (от 8 символов), передайте клиенту</div>
         <input type="password" id="clientPw" class="zip-domain" placeholder="пароль (от 8 символов)" autocomplete="new-password" required>
+        <div id="clientTariffWrap" style="width:100%">
         <div class="g-hint" style="width:100%"><span class="ar"></span>выберите тариф — активен 30 дней</div>
         <select id="clientTariff" class="zip-domain">
           <option value="free">Free — 1 сайт</option>
           <option value="pro">Pro — 5 сайтов</option>
           <option value="agency">Agency — 20 сайтов</option>
-        </select>
+        </select></div>
         <button class="ul-btn" type="submit" id="clientBtn"><span class="flip"><i>Создать кабинет</i><i>Добавить →</i></span><span class="crn"></span></button>
         <div class="btn-cap" style="width:100%"><b>▶</b> «Создать кабинет» — клиент сразу сможет войти со своим email; его сайты появятся в общем списке мониторинга с пометкой владельца.</div>
       </form>
       <div id="clientsList"></div>
       <div class="ai-note" id="clientMsg"></div>
-      <div class="note" style="margin-top:8px">Клиент входит со своим email и сам добавляет сайты в мониторинг — они сразу попадают в его кабинет и в ваш общий список. Тариф, выданный при создании, активен 30 дней (дальше клиент платит сам или вы выдаёте заново). Назначить сайт клиенту вручную: POST /api/users/assign (см. /docs).</div>
+      <div class="note" style="margin-top:8px">Клиент входит со своим email и видит только свои сайты; вы видите всё. У агентства клиенты живут на вашем тарифе (лимит сайтов общий), видят ваш бренд в отчётах и не платят сами. Передать сайт клиенту — кнопка «клиенту» в строке сайта.</div>
     </div>
       <div class="card" id="billingCard" style="display:none">
       <div class="card-head"><h2>Тариф и оплата</h2><span class="tag" id="billProv">…</span></div>
@@ -2202,7 +2203,7 @@ function renderMon(m){
     const d = s.delta || 0;
     const c = s.crawl || null;
     return `<tr><td class="dead-url">${esc(s.url)}` +
-      (s.owner && ME && ME.role === 'admin' ? `<br><span class="muted-cell">владелец: ${esc(s.owner)}</span>` : '') +
+      (s.owner && ME && (ME.role === 'admin' || ME.is_agency) && s.owner !== ME.email ? `<br><span class="muted-cell">клиент: ${esc(s.owner)}</span>` : '') +
       `</td>` +
       `<td><span class="chip ${(s.last_score ?? 0) >= 80 ? 'ok' : (s.last_score ?? 0) >= 55 ? 'warn' : 'bad'}">${s.last_score ?? '—'}</span></td>` +
       `<td>${d ? `<span class="chip ${d > 0 ? 'ok' : 'bad'}">${d > 0 ? '+' : ''}${d}</span>` : '<span class="chip">—</span>'}</td>` +
@@ -2335,13 +2336,13 @@ $('#pdfBtn').addEventListener('click', async () => {
 async function loadBrand(){
   try {
     const b = await (await fetch(`${api}/api/brand`)).json();
-    if (ME && ME.role === 'client') {
+    if (ME && ME.role === 'client' && !ME.is_agency) {
       $('#brandLine').style.display = 'block';
       $('#brandLine').innerHTML = b.name
         ? `Отчёты и алерты готовит ваш исполнитель: <b>${esc(b.name)}</b>` +
           (b.domain ? ` · ${esc(b.domain)}` : '')
         : 'Отчёты и алерты готовит ваш исполнитель.';
-    } else if (ME && ME.role === 'admin') {
+    } else if (ME && (ME.role === 'admin' || ME.is_agency)) {
       if (!$('#pdfBrand').value.trim() && b.name) $('#pdfBrand').value = b.name;
       if (!$('#pdfDomain').value.trim() && b.domain) $('#pdfDomain').value = b.domain;
       if (b.color) $('#pdfColor').value = b.color;
@@ -2878,19 +2879,22 @@ function applyRole(){
   if (_dv) _dv.textContent = 'до ' + ME.crawl_pages + ' страниц';
   if (window.__setAuth) window.__setAuth(true);
   $('#accEmail').textContent = ME.email;
-  $('#accRole').textContent = ME.role === 'admin' ? 'админ' : 'клиент';
+  const MGR = ME.role === 'admin' || ME.is_agency;   // 4.0: агентство управляет своими клиентами
+  $('#accRole').textContent = ME.role === 'admin' ? 'админ' : ME.is_agency ? 'агентство'
+    : ME.managed ? 'клиент агентства' : 'клиент';
   $('#accTariff').textContent = ME.active_tariff.toUpperCase() +
     (ME.paid_until ? ' · до ' + ME.paid_until.slice(0, 10) : '');
   $('#crawlTag').textContent = 'до ' + ME.crawl_pages + ' страниц';
-  $('#clientsCard').style.display = ME.role === 'admin' ? 'block' : 'none';
-  $('#webhookCard').style.display = ME.role === 'admin' ? 'block' : 'none';
+  $('#clientsCard').style.display = MGR ? 'block' : 'none';
+  $('#webhookCard').style.display = MGR ? 'block' : 'none';
+  $('#clientTariffWrap').style.display = ME.role === 'admin' ? '' : 'none';
   $('#journalCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   $('#ymCard').style.display = ME.role === 'admin' ? 'block' : 'none';   // Вебмастер (этап P)
   if (ME.role === 'admin') loadJournal();     // бортовой журнал (этап O)
   $('#statusCard').style.display = 'block';   // публичный статус — любой роли (этап N)
   loadStatus();
   $('#twBox').style.display = 'block';         // 2FA — у любой роли (этап J)
-  $('#billingCard').style.display = ME.role === 'admin' ? 'none' : 'block';
+  $('#billingCard').style.display = ME.role === 'admin' || ME.managed ? 'none' : 'block';
   $('#zipCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   loadMon();                                   // сервер сам отфильтрует по роли
   loadEvents();                                // график событий по дням (этап M)
@@ -2898,7 +2902,8 @@ function applyRole(){
   loadTw();
   loadBrand();                                 // витрина клиента / префилл бренда (этап K)
   wsConnect();                                 // живая лента алертов (этап L)
-  if (ME.role === 'admin') loadClients(); else { loadBilling(); loadNotify(); }
+  if (MGR) loadClients();
+  if (ME.role !== 'admin') { if (!ME.managed) loadBilling(); loadNotify(); }
   $('#notifyCard').style.display = ME.role === 'admin' ? 'none' : 'block';
 }
 $('#loginForm').addEventListener('submit', async e => {
@@ -3084,7 +3089,22 @@ $('#pwForm').addEventListener('submit', async e => {
   } catch (err) { $('#pwMsg').textContent = 'ошибка: ' + err.message; }
 });
 
-/* клиенты (видит только админ) */
+/* передать сайт клиенту (4.0: админ и агентства) */
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-uassign]');
+  if (!b) return;
+  const m = await (await fetch(`${api}/api/monitor`)).json();
+  const list = (m.sites || []).map((s, i) => `${i + 1}. ${s.url}${s.owner ? ' (' + s.owner + ')' : ''}`).join('\n');
+  const n = prompt(`Какой сайт передать ${b.dataset.uassign}? Введите номер:\n${list}`);
+  const site = (m.sites || [])[(+n || 0) - 1];
+  if (!site) return;
+  const r = await fetch(`${api}/api/users/assign`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({email: b.dataset.uassign, site_id: site.id})});
+  $('#clientMsg').textContent = r.ok ? `сайт ${site.url} передан ✓` : 'ошибка: ' + (await r.json()).detail;
+  loadClients(); loadMon();
+});
+
+/* клиенты (админ и агентства) */
 async function loadClients(){
   try {
     const r = await fetch(`${api}/api/users`);
@@ -3093,8 +3113,9 @@ async function loadClients(){
     const rows = d.users.map(u => `<tr><td class="dead-url">${esc(u.email)}</td>` +
       `<td><span class="chip ${u.role === 'admin' ? 'ok' : ''}">${u.role === 'admin' ? 'админ' : esc(u.active_tariff)}</span></td>` +
       `<td class="muted-cell">${u.sites} сайт(ов)</td>` +
+      `<td><button class="ai-copy" data-uassign="${esc(u.email)}"${u.role === 'admin' ? ' disabled style="opacity:.4"' : ''}>передать сайт</button></td>` +
       `<td><button class="ai-copy" data-udel="${esc(u.email)}"${u.role === 'admin' ? ' disabled style="opacity:.4"' : ''}>удалить</button></td></tr>`).join('');
-    $('#clientsList').innerHTML = `<div class="tbl-wrap"><table class="tbl"><tr><th>Email</th><th>Тариф</th><th>Сайты</th><th></th></tr>${rows}</table></div>`;
+    $('#clientsList').innerHTML = `<div class="tbl-wrap"><table class="tbl"><tr><th>Email</th><th>Тариф</th><th>Сайты</th><th></th><th></th></tr>${rows}</table></div>`;
   } catch (_) { /* карточка умолчит — не критично */ }
 }
 $('#clientForm').addEventListener('submit', async e => {

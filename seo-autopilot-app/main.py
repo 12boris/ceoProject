@@ -125,6 +125,7 @@ import logging
 
 import config
 import netguard
+import tenancy
 import ratelimit
 import invoice_engine
 import legal_engine
@@ -169,7 +170,7 @@ def api_monitor_events(request: Request, days: int = Query(30, ge=7, le=90)):
     per: dict = {}
     total = 0
     for s in monitor_engine._load()["sites"]:
-        if user["role"] != "admin" and s.get("owner") != user["email"]:
+        if not tenancy.may_see_owner(user, s.get("owner", "")):
             continue
         for a in s.get("alerts", []):
             d = (a.get("ts") or "")[:10]
@@ -183,6 +184,19 @@ def api_monitor_events(request: Request, days: int = Query(30, ge=7, le=90)):
     return JSONResponse({"days": [{"d": d, **per[d]} for d in tail], "total": total})
 
 
+def _require_hooks(request: Request) -> dict:
+    """Вебхуки: админ платформы (свои — на все сайты) и агентства (на свои сайты)."""
+    user = require_user(request)
+    if not tenancy.can_manage_clients(user):
+        raise HTTPException(status_code=403,
+                            detail="Вебхуки доступны администратору и агентствам на тарифе Agency.")
+    return user
+
+
+def _hook_owner(user: dict) -> str:
+    return "" if tenancy.is_admin(user) else user["email"]
+
+
 class WebhookAdd(BaseModel):
     url: str = Field(..., min_length=12, max_length=300)
     secret: str = Field("", max_length=120)
@@ -192,12 +206,10 @@ class WebhookAdd(BaseModel):
 async def api_webhook_add(request: Request, body: WebhookAdd):
     """Подписка URL на события (этап M, только админ): секрет возвращается
     один раз — приёмник проверяет X-SEOAP-Signature (HMAC-SHA256 от тела)."""
-    user = require_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Вебхуки подписывает администратор агентства.")
+    user = _require_hooks(request)
     try:
         await netguard.check_url(body.url.strip())       # SSRF: только публичные приёмники
-        row = webhook_engine.subscribe(body.url, body.secret)
+        row = webhook_engine.subscribe(body.url, body.secret, owner=_hook_owner(user))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return JSONResponse({"ok": True, "id": row["id"], "url": row["url"],
@@ -210,10 +222,8 @@ async def api_webhook_add(request: Request, body: WebhookAdd):
 def api_webhook_list(request: Request):
     """Список подписок (этап M, только админ): секрет замаскирован, виден
     статус последней доставки."""
-    user = require_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Вебхуки видит только администратор.")
-    return JSONResponse({"hooks": webhook_engine.list_all()})
+    user = _require_hooks(request)
+    return JSONResponse({"hooks": webhook_engine.list_all(_hook_owner(user))})
 
 
 class WebhookDel(BaseModel):
@@ -223,10 +233,8 @@ class WebhookDel(BaseModel):
 @app.post("/api/webhooks/delete")
 def api_webhook_delete(request: Request, body: WebhookDel):
     """Отмена подписки (этап M, только админ)."""
-    user = require_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Вебхуки удаляет только администратор.")
-    if not webhook_engine.delete(body.id):
+    user = _require_hooks(request)
+    if not webhook_engine.delete(body.id, _hook_owner(user)):
         raise HTTPException(status_code=404, detail="Такой подписки нет.")
     return JSONResponse({"ok": True})
 
@@ -235,12 +243,10 @@ def api_webhook_delete(request: Request, body: WebhookDel):
 async def api_webhook_test(request: Request):
     """Тестовая доставка (этап M, только админ): подписанный POST во все
     активные приёмники; ответы/ошибки видны сразу и в списке подписок."""
-    user = require_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Тест вебхуков — для администратора.")
+    user = _require_hooks(request)
     results = await webhook_engine.dispatch(
         {"kind": "test", "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-         "text": "Тестовое событие: вебхуки работают."})
+         "text": "Тестовое событие: вебхуки работают."}, only_owner=_hook_owner(user))
     if not results:
         raise HTTPException(status_code=400, detail="Нет активных подписок — сначала добавьте URL.")
     return JSONResponse({"ok": True, "results": results})
@@ -373,7 +379,10 @@ def public_status(token: str):
         raise HTTPException(status_code=429, detail="Слишком часто: не более 60 показов в минуту.",
                             headers={"Retry-After": "30"})
     views = _status_views(token, inc=True)
-    sites = monitor_engine.list_sites(None if owner == "admin@local" else owner)
+    row = auth_engine.user_row(owner)
+    if not row:
+        raise HTTPException(status_code=404, detail="Страница статуса выключена или ссылка неверна.")
+    sites = monitor_engine.list_sites(tenancy.owners_for(auth_engine.user_info(row)))
     return HTMLResponse(_status_html(sites, views),
                         headers={"Cache-Control": "no-store",
                                  "X-Robots-Tag": "noindex"})
@@ -477,13 +486,13 @@ def _own_site(user: dict, site_id: str) -> dict:
     site = monitor_engine.get_site(site_id)
     if not site:
         raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
-    if user["role"] != "admin" and site.get("owner") != user["email"]:
+    if not tenancy.may_see_owner(user, site.get("owner", "")):
         raise HTTPException(status_code=403, detail="Это сайт другого клиента.")
     return site
 
 
 def _list_for(user: dict) -> dict:
-    return monitor_engine.list_sites(None if user["role"] == "admin" else user["email"])
+    return monitor_engine.list_sites(tenancy.owners_for(user))
 
 
 @app.get("/", include_in_schema=False)
@@ -702,7 +711,7 @@ def api_alerts_csv(request: Request):
     user = require_user(request)
     rows = [["ts", "site", "level", "text"]]
     for s in monitor_engine._load()["sites"]:
-        if user["role"] != "admin" and s.get("owner") != user["email"]:
+        if not tenancy.may_see_owner(user, s.get("owner", "")):
             continue
         for a in s.get("alerts", []):
             rows.append([a.get("ts", ""), s["url"], a.get("level", ""), a.get("text", "")])
@@ -716,10 +725,12 @@ def api_alerts_csv(request: Request):
 # ══════════════════════════════════════════════════════════════════════════════
 # ЭТАП K: бренд на сервере (витрина клиента), пуш-алерты, смена тарифа
 # ══════════════════════════════════════════════════════════════════════════════
-def _brand_out() -> dict:
-    return {"name": auth_engine.get_setting("brand_name"),
-            "domain": auth_engine.get_setting("brand_domain"),
-            "color": auth_engine.get_setting("brand_color")}
+def _brand_out(user: dict | None = None) -> dict:
+    """Бренд платформы (админ) или агентства (агентство и его клиенты)."""
+    p = tenancy.brand_prefix(user) if user else ""
+    return {"name": auth_engine.get_setting(f"{p}brand_name"),
+            "domain": auth_engine.get_setting(f"{p}brand_domain"),
+            "color": auth_engine.get_setting(f"{p}brand_color")}
 
 
 class BrandSave(BaseModel):
@@ -733,19 +744,21 @@ def api_brand_save(request: Request, body: BrandSave):
     """Бренд агентства на сервере (этап K): витрина в кабинете клиента и
     дефолт для white-label PDF. Хранится в auth.db (таблица settings)."""
     user = require_user(request)
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Бренд задаёт администратор агентства.")
-    auth_engine.set_setting("brand_name", body.name.strip())
-    auth_engine.set_setting("brand_domain", body.domain.strip())
-    auth_engine.set_setting("brand_color", body.color.strip())
-    return JSONResponse({"ok": True, "brand": _brand_out()})
+    if not tenancy.can_manage_clients(user):
+        raise HTTPException(status_code=403, detail="Бренд задаёт администратор или агентство (тариф Agency).")
+    if body.color.strip() and not re.fullmatch(r"#[0-9a-fA-F]{6}", body.color.strip()):
+        raise HTTPException(status_code=400, detail="Цвет — в формате #RRGGBB.")
+    p = tenancy.brand_prefix(user)
+    auth_engine.set_setting(f"{p}brand_name", body.name.strip())
+    auth_engine.set_setting(f"{p}brand_domain", body.domain.strip())
+    auth_engine.set_setting(f"{p}brand_color", body.color.strip())
+    return JSONResponse({"ok": True, "brand": _brand_out(user)})
 
 
 @app.get("/api/brand")
 def api_brand_get(request: Request):
     """Бренд агентства — видит любой пользователь (клиенту он рисует витрину)."""
-    require_user(request)
-    return JSONResponse(_brand_out())
+    return JSONResponse(_brand_out(require_user(request)))
 
 
 @app.post("/api/notify/test")
@@ -782,8 +795,8 @@ def api_billing_change(request: Request, body: ChangeTariff):
     """Смена тарифа клиентом (этап K): Free — сразу и бесплатно; платные
     тарифы оформляются кнопкой оплаты (checkout → confirm)."""
     user = require_user(request)
-    if user["role"] == "admin":
-        raise HTTPException(status_code=400, detail="Админу тариф не нужен — у него безлимит агентства.")
+    if user["role"] == "admin" or user.get("managed"):
+        raise HTTPException(status_code=400, detail="Тариф этого кабинета задаёт агентство.")
     if body.tariff not in tariffs.TARIFFS:
         raise HTTPException(status_code=400, detail="Такого тарифа нет.")
     if body.tariff != "free":
@@ -911,14 +924,17 @@ async def api_monitor_add(request: Request, body: SiteIn):
     """Добавляет сайт и сразу делает первый реальный прогон (база для сравнений)."""
     user = require_user(request)
     # лимит тарифа: у клиента не больше limit сайтов под мониторингом (админ — без лимита)
-    max_owned = None
+    max_owned, pool = None, None
     if user["role"] != "admin":
         limit = auth_engine.active_tariff(user)
-        n = max_owned = tariffs.limit_for(limit)
-        if monitor_engine.owned_count(user["email"]) >= n:
+        pool, n = tenancy.pool_for(user)
+        max_owned = n
+        if monitor_engine.owned_count(pool) >= n:
+            who = "агентства" if user.get("managed") or user.get("is_agency") else "тарифа"
             raise HTTPException(status_code=402,
-                                detail=f"Лимит тарифа {limit.upper()}: {n} сайт(ов). "
-                                       f"Обновите тариф в карточке «Тариф и оплата».")
+                                detail=f"Лимит {who} {limit.upper()}: {n} сайт(ов). "
+                                       + ("Обратитесь к вашему агентству." if user.get("managed")
+                                          else "Обновите тариф в карточке «Тариф и оплата»."))
     url = body.url.strip()
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
@@ -927,7 +943,7 @@ async def api_monitor_add(request: Request, body: SiteIn):
         try:
             site = await monitor_engine.add_site(url, body.interval_h, body.competitors,
                                                  owner, crawl_weekly=body.crawl_weekly,
-                                                 max_owned=max_owned)
+                                                 max_owned=max_owned, pool=pool)
         except monitor_engine.LimitError as e:
             raise HTTPException(status_code=402, detail=str(e))
         except ValueError as e:
@@ -1024,15 +1040,13 @@ def api_monitor_remove(request: Request, body: SiteId):
 @app.get("/api/monitor/digest")
 def api_monitor_digest(request: Request):
     user = require_user(request)
-    email = None if user["role"] == "admin" else user["email"]
-    return JSONResponse(monitor_engine.weekly_digest(email))
+    return JSONResponse(monitor_engine.weekly_digest(tenancy.owners_for(user)))
 
 
 @app.get("/api/monitor/digest.eml")
 def api_monitor_digest_eml(request: Request):
     user = require_user(request)
-    email = None if user["role"] == "admin" else user["email"]
-    d = monitor_engine.weekly_digest(email)
+    d = monitor_engine.weekly_digest(tenancy.owners_for(user))
     to = "" if user["role"] == "admin" else user["email"]
     return Response(monitor_engine.digest_eml(d, to), media_type="message/rfc822",
                     headers={"Content-Disposition": 'attachment; filename="seo-digest.eml"'})
@@ -1042,8 +1056,7 @@ def api_monitor_digest_eml(request: Request):
 def api_monitor_digest_send(request: Request):
     user = require_user(request)
     try:
-        email = None if user["role"] == "admin" else user["email"]
-        d = monitor_engine.weekly_digest(email)
+        d = monitor_engine.weekly_digest(tenancy.owners_for(user))
         return {"ok": True, "result": monitor_engine.send_digest_smtp(d)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1366,65 +1379,100 @@ def api_auth_reset(request: Request, body: ResetIn):
             "email": email}
 
 
+def _require_manager(request: Request) -> dict:
+    """Управление кабинетами: админ платформы или агентство на тарифе Agency."""
+    user = require_user(request)
+    if not tenancy.can_manage_clients(user):
+        raise HTTPException(status_code=403,
+                            detail="Кабинеты клиентов создают администратор и агентства на тарифе Agency.")
+    return user
+
+
+def _managed_or_404(user: dict, email: str) -> str:
+    email = auth_engine._norm(email)
+    if not auth_engine.user_exists(email) or not tenancy.manages(user, email):
+        raise HTTPException(status_code=404, detail="Такого пользователя нет.")
+    return email
+
+
 @app.get("/api/users")
 def api_users_list(request: Request):
-    user = require_admin(require_user(request))
-    out = []
-    for u in auth_engine.list_users():
-        out.append(u | {"sites": monitor_engine.owned_count(u["email"])})
-    return JSONResponse({"users": out})
+    """Админ — все кабинеты; агентство — кабинеты своих клиентов."""
+    user = _require_manager(request)
+    rows = auth_engine.list_users() if tenancy.is_admin(user) else \
+        [u for u in auth_engine.list_users() if u.get("agency") == user["email"]]
+    return JSONResponse({"users": [u | {"sites": monitor_engine.owned_count(u["email"])} for u in rows],
+                         "max_clients": None if tenancy.is_admin(user) else tenancy.MAX_CLIENTS_PER_AGENCY})
 
 
 @app.post("/api/users")
 def api_users_create(request: Request, body: UserIn):
-    require_admin(require_user(request))
+    """Новый кабинет клиента. Админ может выдать тариф (грант на 30 дней);
+    агентство заводит своих клиентов — они живут на тарифе агентства."""
+    user = _require_manager(request)
+    admin = tenancy.is_admin(user)
+    if not admin and len(tenancy.clients_of(user["email"])) >= tenancy.MAX_CLIENTS_PER_AGENCY:
+        raise HTTPException(status_code=402,
+                            detail=f"У агентства уже {tenancy.MAX_CLIENTS_PER_AGENCY} клиентских кабинетов.")
+    tariff = body.tariff if admin else "free"
     try:
-        auth_engine.create_user(body.email, body.password, "client", body.tariff)
+        auth_engine.create_user(body.email, body.password, "client", tariff)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # тариф, выданный админом, — грант на 30 дней (дальше клиент платит сам
-    # через Stripe/ЮKassa, тогда срок продлится от текущей даты)
-    if body.tariff != "free":
-        auth_engine.mark_paid(body.email, body.tariff)
-    return {"ok": True, "email": body.email.strip().lower()}
+    email = body.email.strip().lower()
+    if not admin:
+        auth_engine.update_user(email, agency=user["email"])
+    elif tariff != "free":
+        auth_engine.mark_paid(email, tariff)
+    return {"ok": True, "email": email}
 
 
 @app.post("/api/users/assign")
 def api_users_assign(request: Request, body: AssignIn):
-    require_admin(require_user(request))
-    emails = {u["email"] for u in auth_engine.list_users()}
-    if body.email and body.email not in emails:
-        raise HTTPException(status_code=404, detail="Такого пользователя нет.")
-    if not monitor_engine.assign_site(body.site_id, body.email):
+    """Передать сайт клиенту (или себе — email пустой)."""
+    user = _require_manager(request)
+    site = _own_site(user, body.site_id)
+    target = ""
+    if body.email:
+        target = _managed_or_404(user, body.email)
+    elif not tenancy.is_admin(user):
+        target = user["email"]                       # агентство забирает сайт себе
+    if not monitor_engine.assign_site(site["id"], target):
         raise HTTPException(status_code=404, detail="Такого сайта нет в мониторинге.")
-    return {"ok": True, "site_id": body.site_id, "owner": body.email}
+    return {"ok": True, "site_id": body.site_id, "owner": target}
 
 
 @app.post("/api/users/remove")
 def api_users_remove(request: Request, body: UserEmail):
-    require_admin(require_user(request))
+    user = _require_manager(request)
+    email = _managed_or_404(user, body.email)
     try:
-        removed = auth_engine.remove_user(body.email)
+        removed = auth_engine.remove_user(email)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not removed:
         raise HTTPException(status_code=404, detail="Такого пользователя нет.")
-    # его сайты возвращаются в пул «без владельца» — данные не теряются
-    monitor_engine.unassign_owner(body.email.strip().lower())
+    for c in tenancy.clients_of(email):              # удалили агентство — клиенты становятся самостоятельными
+        auth_engine.update_user(c, agency="")
+    # сайты клиента возвращаются агентству (у админа — в пул «без владельца»)
+    if tenancy.is_admin(user):
+        monitor_engine.unassign_owner(email)
+    else:
+        for s in monitor_engine.list_sites(email)["sites"]:
+            monitor_engine.assign_site(s["id"], user["email"])
     return {"ok": True}
 
 
 @app.post("/api/users/setpw")
 def api_users_setpw(request: Request, body: SetPwIn):
-    """Админ назначает клиенту новый пароль (например, пока у него не настроен SMTP)."""
-    require_admin(require_user(request))
-    if not auth_engine.user_exists(body.email):
-        raise HTTPException(status_code=404, detail="Такого пользователя нет.")
+    """Назначить клиенту новый пароль (например, пока не настроен SMTP)."""
+    user = _require_manager(request)
+    email = _managed_or_404(user, body.email)
     try:
-        auth_engine.set_password_direct(body.email, body.password)
+        auth_engine.set_password_direct(email, body.password)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"ok": True, "message": f"Пароль для {body.email.strip().lower()} назначен."}
+    return {"ok": True, "message": f"Пароль для {email} назначен."}
 
 
 @app.get("/api/crawl")
@@ -1449,7 +1497,7 @@ async def api_crawl(request: Request, url: str = Query(..., max_length=200),
 def api_billing_status(request: Request):
     user = require_user(request)
     return {"user": user,
-            "owned": monitor_engine.owned_count(user["email"]),
+            "owned": monitor_engine.owned_count(tenancy.pool_for(user)[0]),
             "providers": billing_engine.configured(),
             "subscription_mode": billing_engine.subscription_mode(),
             "tariffs": tariffs.TARIFFS,
@@ -1464,6 +1512,8 @@ async def api_billing_checkout(request: Request, body: CheckoutIn):
     user = require_user(request)
     if user["role"] == "admin":
         raise HTTPException(status_code=400, detail="Админу оплачивать не нужно.")
+    if user.get("managed"):
+        raise HTTPException(status_code=400, detail="Ваш тариф оплачивает агентство.")
     try:
         base = str(request.base_url).rstrip("/")
         return await billing_engine.checkout(body.tariff, user["email"], base,
@@ -1832,6 +1882,8 @@ def api_invoice_create(request: Request, body: InvoiceIn):
     user = require_user(request)
     if user["role"] == "admin":
         raise HTTPException(status_code=400, detail="Админу оплачивать не нужно.")
+    if user.get("managed"):
+        raise HTTPException(status_code=400, detail="Ваш тариф оплачивает агентство.")
     _rate_guard(f"invoice:{user['email']}", 10, 86400, "Не больше 10 счетов в сутки.")
     try:
         inv = invoice_engine.create(user["email"], body.tariff, body.months, body.company,

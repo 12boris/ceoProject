@@ -119,6 +119,8 @@ _MIGRATIONS = (
     "ALTER TABLE users ADD COLUMN notify_email_on INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE users ADD COLUMN tg_chat TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE users ADD COLUMN notify_tg_on INTEGER NOT NULL DEFAULT 1",
+    # 4.0: мультиарендность — клиент, которого ведёт агентство (email агентства)
+    "ALTER TABLE users ADD COLUMN agency TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE payments ADD COLUMN months INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE payments ADD COLUMN amount INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE payments ADD COLUMN paid_at TEXT NOT NULL DEFAULT ''",
@@ -289,8 +291,8 @@ def validate_session(token: str) -> dict | None:
     if not row or row["expires"] < time.time():
         con.close()
         return None
-    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until FROM users "
-                       "WHERE email=?", (row["email"],)).fetchone()
+    user = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users WHERE email=?", (row["email"],)).fetchone()
     con.close()
     return user_info(dict(user)) if user else None
 
@@ -325,9 +327,16 @@ def drop_sessions(email: str, keep: str = "") -> None:
 
 
 def active_tariff(user: dict) -> str:
-    """Оплаченный тариф или Free, если срок вышел (админ — без ограничений)."""
+    """Оплаченный тариф или Free, если срок вышел (админ — без ограничений).
+    Клиент агентства живёт на тарифе своего агентства."""
     if user.get("role") == "admin":
         return "agency"
+    if user.get("agency"):
+        con = _conn()
+        ag = con.execute("SELECT email, role, tariff, paid_until FROM users WHERE email=?",
+                         (user["agency"],)).fetchone()
+        con.close()
+        return active_tariff(dict(ag)) if ag else "free"
     pu = (user.get("paid_until") or "")[:19]
     if pu:
         try:
@@ -341,7 +350,10 @@ def active_tariff(user: dict) -> str:
 def user_info(u: dict) -> dict:
     """Наружу: без хэша. Лимиты — по активному тарифу (сайты + страницы обхода)."""
     t = active_tariff(u)
+    agency = u.get("agency") or ""
     return {"email": u["email"], "role": u["role"], "tariff": u["tariff"],
+            "agency": agency, "managed": bool(agency),
+            "is_agency": u["role"] == "client" and not agency and t == "agency",
             "active_tariff": t, "limit": tariffs.limit_for(t),
             "crawl_pages": tariffs.crawl_pages_for(t),
             "paid_until": u.get("paid_until", ""), "created": u.get("created", ""),
@@ -351,8 +363,8 @@ def user_info(u: dict) -> dict:
 
 def list_users() -> list:
     con = _conn()
-    rows = con.execute("SELECT email, role, tariff, paid_until, created, trial_until FROM users "
-                       "ORDER BY created DESC").fetchall()
+    rows = con.execute("SELECT email, role, tariff, paid_until, created, trial_until, agency "
+                       "FROM users ORDER BY created DESC").fetchall()
     con.close()
     return [user_info(dict(r)) for r in rows]
 
@@ -448,7 +460,7 @@ def update_user(email: str, **fields) -> None:
     allowed = {"autopay_method", "autopay_title", "autopay_months", "autopay_fails",
                "autopay_last", "consent_at", "consent_ip", "verified", "trial_until",
                "tariff", "paid_until", "notify_email", "notify_email_on", "tg_chat",
-               "notify_tg_on"}
+               "notify_tg_on", "agency"}
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"Нельзя менять поля: {', '.join(sorted(bad))}")

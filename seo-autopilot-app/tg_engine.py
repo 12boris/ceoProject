@@ -129,6 +129,9 @@ async def notify_site(url: str, alerts: list, owner: str = "", agency: bool = Tr
         except Exception as e:
             out.append(f"Email не удался: {e}")
     out += await _client_channels(owner, text, f"SEO-алерты: {url}")
+    ag = (auth_engine.user_row(owner) or {}).get("agency") if owner else ""
+    if ag:                                       # агентство тоже узнаёт об алертах своих клиентов
+        out += await _client_channels(ag, text, f"SEO-алерты клиента: {url}")
     return out
 
 

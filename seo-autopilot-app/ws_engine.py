@@ -18,18 +18,25 @@ _clients: dict = {}
 
 
 def _may_see(viewer: dict, owner: str | None, only: str | None) -> bool:
-    """Админ видит всё (кроме адресных событий другим); клиент — только
-    события своих сайтов. Сайт без владельца — только админу."""
+    """Админ видит всё (кроме адресных событий другим); агентство — свои сайты
+    и сайты своих клиентов; клиент — только свои. Сайт без владельца — админу."""
     if only is not None:
         return viewer.get("email") == only
     if viewer.get("role") == "admin":
         return True
-    return bool(owner) and viewer.get("email") == owner
+    if not owner:
+        return False
+    if owner == viewer.get("email"):
+        return True
+    import tenancy                              # агентство видит события своих клиентов
+    return viewer.get("is_agency") and tenancy.agency_of(owner) == viewer.get("email")
 
 
 async def register(ws, user: dict | None = None) -> None:
     """Держит соединение открытым; клиент шлёт ping-строки для keepalive."""
-    _clients[ws] = {"email": (user or {}).get("email", ""), "role": (user or {}).get("role", "")}
+    u = user or {}
+    _clients[ws] = {"email": u.get("email", ""), "role": u.get("role", ""),
+                    "is_agency": bool(u.get("is_agency"))}
     try:
         await ws.send_json({"kind": "hello", "text": "Лента подключена"})
         while True:

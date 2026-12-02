@@ -59,6 +59,10 @@ def _conn() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     for ddl in _DDL:
         con.execute(ddl)
+    try:     # 4.0: подписки агентств — owner = email агентства, '' — платформа (админ)
+        con.execute("ALTER TABLE webhooks ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     return con
 
 
@@ -67,7 +71,7 @@ def sign(secret: str, body: bytes) -> str:
     return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
-def subscribe(url: str, secret: str = "") -> dict:
+def subscribe(url: str, secret: str = "", owner: str = "") -> dict:
     """Добавляет подписку; возвращает её вместе с секретом (показ один раз)."""
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")) or len(url) < 12:
@@ -78,25 +82,25 @@ def subscribe(url: str, secret: str = "") -> dict:
     if con.execute("SELECT 1 FROM webhooks WHERE url=?", (url,)).fetchone():
         con.close()
         raise ValueError("Этот URL уже подписан.")
-    n = con.execute("SELECT COUNT(*) c FROM webhooks").fetchone()["c"]
+    n = con.execute("SELECT COUNT(*) c FROM webhooks WHERE owner=?", (owner,)).fetchone()["c"]
     if n >= MAX_HOOKS:
         con.close()
         raise ValueError(f"Максимум {MAX_HOOKS} подписок — удалите лишнюю.")
     row = {"id": secrets.token_hex(6), "url": url,
            "secret": secret.strip() or secrets.token_hex(24),
            "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    con.execute("INSERT INTO webhooks(id, url, secret, created) VALUES(?,?,?,?)",
-                (row["id"], row["url"], row["secret"], row["created"]))
+    con.execute("INSERT INTO webhooks(id, url, secret, created, owner) VALUES(?,?,?,?,?)",
+                (row["id"], row["url"], row["secret"], row["created"], owner))
     con.commit()
     con.close()
     return row                                  # с секретом — только здесь
 
 
-def list_all() -> list:
-    """Подписки для админки: секрет замаскирован, плюс число ожидающих
+def list_all(owner: str = "") -> list:
+    """Подписки владельца: секрет замаскирован, плюс число ожидающих
     ретраев (этап N)."""
     con = _conn()
-    rows = con.execute("SELECT * FROM webhooks ORDER BY created").fetchall()
+    rows = con.execute("SELECT * FROM webhooks WHERE owner=? ORDER BY created", (owner,)).fetchall()
     pend = dict(con.execute(
         "SELECT hook_id, COUNT(*) c FROM retries GROUP BY hook_id").fetchall())
     con.close()
@@ -107,9 +111,9 @@ def list_all() -> list:
              "last_status": r["last_status"]} for r in rows]
 
 
-def delete(hid: str) -> bool:
+def delete(hid: str, owner: str = "") -> bool:
     con = _conn()
-    cur = con.execute("DELETE FROM webhooks WHERE id=?", (hid,))
+    cur = con.execute("DELETE FROM webhooks WHERE id=? AND owner=?", (hid, owner))
     con.execute("DELETE FROM retries WHERE hook_id=?", (hid,))
     con.commit()
     con.close()
@@ -126,12 +130,19 @@ def _set_status(hid: str, status: str) -> None:
         pass
 
 
-async def dispatch(event: dict) -> list:
-    """POST события всем активным подпискам. Ничего не бросает наружу:
-    ошибка доставки — статус в базе, запись в очередь ретраев и строка
-    в результате."""
+async def dispatch(event: dict, site_agency: str | None = None,
+                   only_owner: str | None = None) -> list:
+    """POST события подпискам. Получатели: платформа (owner='') — всё;
+    агентство — события своих сайтов (site_agency); only_owner — адресный
+    тест одному владельцу. Ничего не бросает наружу: ошибка доставки —
+    статус в базе, запись в очередь ретраев и строка в результате."""
     con = _conn()
-    rows = con.execute("SELECT * FROM webhooks WHERE active=1").fetchall()
+    if only_owner is not None:
+        rows = con.execute("SELECT * FROM webhooks WHERE active=1 AND owner=?",
+                           (only_owner,)).fetchall()
+    else:
+        rows = con.execute("SELECT * FROM webhooks WHERE active=1 AND (owner='' OR owner=?)",
+                           (site_agency or "\x00",)).fetchall()
     con.close()
     if not rows:
         return []
