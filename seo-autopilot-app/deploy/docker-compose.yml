@@ -1,0 +1,41 @@
+# deploy/docker-compose.yml — приложение + Caddy (reverse proxy, сертификаты Let's Encrypt
+# выдаются автоматически). Запуск на VPS:  DOMAIN=seo.example.ru docker compose up -d --build
+#
+# Данные (auth.db, monitor.json, keys.env, _out/, fonts/) монтируются из папки
+# приложения — обновление образа данные не трогает. Перед первым запуском:
+#   touch auth.db monitor.json   (docker не умеет монтировать несуществующие файлы)
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    expose:
+      - "8000"
+    volumes:
+      - ../keys.env:/app/keys.env:ro        # ключи — только чтение
+      - ../auth.db:/app/auth.db             # кабинеты и платежи
+      - ../monitor.json:/app/monitor.json   # мониторинг
+      - ../_out:/app/_out                   # исправленные ZIP-архивы
+      - ../fonts:/app/fonts                 # свои TTF для PDF (если есть)
+    environment:
+      # DOMAIN читает Caddy (ниже), приложению достаточно proxy-headers
+      - DOMAIN=${DOMAIN:-seo.example.ru}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"     # HTTP → редирект на HTTPS + ACME-challenge
+      - "443:443"   # HTTPS
+    environment:
+      - DOMAIN=${DOMAIN:-seo.example.ru}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data      # сертификаты
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

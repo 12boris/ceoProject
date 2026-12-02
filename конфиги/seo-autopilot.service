@@ -1,0 +1,19 @@
+# seo-autopilot.service — боевое приложение без Docker
+# 1) Скопируйте в /etc/systemd/system/seo-autopilot.service
+# 2) Поправьте пути (WorkingDirectory, ExecStart) и пользователя
+# 3) systemctl daemon-reload && systemctl enable --now seo-autopilot
+[Unit]
+Description=SEO-Autopilot (FastAPI, uvicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=deploy
+WorkingDirectory=/opt/seo-autopilot-app
+ExecStart=/opt/seo-autopilot-app/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips *
+Restart=on-failure
+RestartSec=3
+EnvironmentFile=/opt/seo-autopilot-app/keys.env
+
+[Install]
+WantedBy=multi-user.target

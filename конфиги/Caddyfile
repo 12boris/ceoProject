@@ -1,0 +1,13 @@
+# deploy/Caddyfile — HTTPS из коробки: Caddy сам выпускает и продлевает
+# сертификат Let's Encrypt для домена из переменной DOMAIN.
+
+{$DOMAIN}
+
+reverse_proxy app:8000
+
+# Безопасные заголовки поверх приложения
+header {
+    Strict-Transport-Security "max-age=31536000"
+    X-Content-Type-Options    "nosniff"
+    Referrer-Policy           "strict-origin-when-cross-origin"
+}
